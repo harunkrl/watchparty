@@ -261,9 +261,11 @@ func postEvent(api *room.Client, ev room.Event) tea.Cmd {
 // playFile mirrors client.py's play: load locally first, then tell the
 // room. The engine is told too (OwnLoad) — our own load never comes back
 // as a room event, and without it a later hello would reload the very
-// file mpv is already playing (F3, master half). F6-A1: the settle (wait
-// + subtitles) continues in the background — the cmd goroutine reports
-// the load to the room immediately instead of after the whole chain.
+// file mpv is already playing (F3, master half). F1: the sidecar attach
+// is the ENGINE's job now (the poll hook attaches it as soon as the file
+// is live) — the picker's private WaitLive+AttachSubs goroutine is gone:
+// it could attach nothing when the file went live late, and it could
+// attach twice.
 func playFile(pl *mpv.Player, api *room.Client, engine *sync.Engine, name string) tea.Cmd {
 	return func() tea.Msg {
 		if _, err := pl.StartLoad(name); err != nil {
@@ -273,11 +275,6 @@ func playFile(pl *mpv.Player, api *room.Client, engine *sync.Engine, name string
 		if err := api.Post(room.Event{Type: "load", Name: name}); err != nil {
 			return errMsg{err}
 		}
-		go func() {
-			if pl.WaitLive(name, time.Now().Add(mpv.LoadWait)) {
-				pl.AttachSubs(name)
-			}
-		}()
 		return loadedMsg{name}
 	}
 }
@@ -410,7 +407,12 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 		m.st = &st
 	case subMsg: // the /sub probe answered (off the update thread)
 		delete(m.subInFlight, msg.key) // the guard clears on answer AND cancel
-		if msg.video != m.now {        // the room moved on while the probe ran
+		if msg.err != nil {
+			// F1: a failed listing says so — "no sidecar subtitles for X"
+			// would be a lie about a server we never reached.
+			return m.failf("subs: could not list (%v)", msg.err)
+		}
+		if msg.video != m.now { // the room moved on while the probe ran
 			if msg.name == "" {
 				return m, nil // a stale list is noise
 			}
@@ -1112,6 +1114,7 @@ type subMsg struct {
 	video string   // the file the probe ran for
 	name  string   // the requested sub ("" = listing)
 	subs  []string // the candidates for video
+	err   error    // F1: the listing FAILED — "no sidecar subtitles" must never stand in for it
 }
 
 // requestSub runs /sub: bare, it lists the sidecar candidates for the
@@ -1142,7 +1145,8 @@ func (m Model) requestSub(name string) (Model, tea.Cmd) {
 	m.subInFlight[key] = true
 	pl, video := m.player, m.now
 	return m, func() tea.Msg {
-		return subMsg{key: key, video: video, name: name, subs: pl.SubCandidates(video)}
+		subs, err := pl.SubCandidates(video)
+		return subMsg{key: key, video: video, name: name, subs: subs, err: err}
 	}
 }
 
@@ -2410,6 +2414,7 @@ func (m Model) helpLines() []string {
 		"alt+↑/↓             sub-delay ±0.5s",
 		"/sub [name]         attach a sidecar sub · bare /sub lists them",
 		"/subdelay <±sec>    set the timing precisely · 0 resets",
+		"j / J (mpv window)  cycle the tracks: sidecar → off → embedded → sidecar (one j turns them off)",
 		title.Render("audio (local — the room never hears it)"),
 		"ctrl+↑/↓            volume ±5",
 		"alt+m               mute",

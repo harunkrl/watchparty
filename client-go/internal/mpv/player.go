@@ -440,6 +440,27 @@ func (p *Player) logf(format string, args ...any) {
 
 // cmd runs one IPC command and waits for its response.
 func (p *Player) cmd(args ...any) (json.RawMessage, error) {
+	return p.cmdWithTimeout(cmdTimeout, args...)
+}
+
+// cmdUntil runs one IPC command with the CALLER's deadline: the wait is
+// bounded by both the command timeout and the remaining budget (F1: the
+// attach must not outlive its deadline, and a wedged mpv must not stack
+// one timeout per sidecar).
+func (p *Player) cmdUntil(deadline time.Time, args ...any) (json.RawMessage, error) {
+	d := time.Until(deadline)
+	if d <= 0 {
+		return nil, fmt.Errorf("mpv: the deadline passed: %v", args)
+	}
+	if d > cmdTimeout {
+		d = cmdTimeout
+	}
+	return p.cmdWithTimeout(d, args...)
+}
+
+// cmdWithTimeout runs one IPC command and waits at most timeout for its
+// response.
+func (p *Player) cmdWithTimeout(timeout time.Duration, args ...any) (json.RawMessage, error) {
 	p.mu.Lock()
 	p.seq++
 	rid := p.seq
@@ -462,7 +483,7 @@ func (p *Player) cmd(args ...any) (json.RawMessage, error) {
 			return nil, fmt.Errorf("mpv: %s: %v", m.Error, args)
 		}
 		return m.Data, nil
-	case <-time.After(cmdTimeout):
+	case <-time.After(timeout):
 		p.mu.Lock()
 		delete(p.pend, rid)
 		p.mu.Unlock()
@@ -751,26 +772,48 @@ func (p *Player) WaitLive(name string, deadline time.Time) bool {
 // AttachSubs attaches the sidecar subtitle tracks (HTTP probe + sub-add
 // tells + the j-key OSD). F6-A1: a continuation step — best-effort, run
 // OFF the engine lock.
-func (p *Player) AttachSubs(name string) {
+//
+// F1: it REPORTS the failure. The old signature returned nothing: a failed
+// /subs probe and a rejected sub-add were swallowed, so the client could
+// neither say so nor retry — the sidecar simply never appeared. The whole
+// attach shares ONE deadline: three sidecars times a 5s step would be 15s
+// of a wedged mpv (the caller's budget is the cap, not a per-step one).
+func (p *Player) AttachSubs(name string, deadline time.Time) error {
 	// R8: subtitle siblings (movie.tr.srt, movie.es.srt, ...) ride along as
 	// selectable tracks — each user switches locally with mpv's j/J keys in
 	// the player window; subtitle choice never enters the sync layer. The
 	// plain <stem>.srt goes first and is selected, matching the old
 	// single-subtitle behaviour; the rest are added unselected.
-	ordered := subCandidates(p.subList(), name)
+	subs, err := p.subList(deadline)
+	if err != nil {
+		return fmt.Errorf("/subs listing failed: %w", err)
+	}
+	ordered := subCandidates(subs, name)
 	added := 0
 	for _, s := range ordered {
 		flag := "auto"
 		if added == 0 {
 			flag = "select" // show the default track immediately
 		}
-		if err := p.tell("sub-add", fmt.Sprintf("%s/sub/%s", p.base, url.PathEscape(s)), flag); err == nil {
-			added++
+		// F1: the reply is READ — a rejected sub-add must be visible, not a
+		// silent no-track (the old fire-and-forget tell could not tell).
+		if _, err := p.cmdUntil(deadline, "sub-add", fmt.Sprintf("%s/sub/%s", p.base, url.PathEscape(s)), flag); err != nil {
+			if added > 0 {
+				// A SIBLING failed: the DEFAULT is already in. Failing the
+				// whole attach would release the claim, the engine would
+				// retry, and the retry would add the default a SECOND time
+				// — a DUPLICATE track (measured). Say it and carry on.
+				p.logf("subs: %s not added: %v", s, err)
+				continue
+			}
+			return fmt.Errorf("sub-add %s failed: %w", s, err)
 		}
+		added++
 	}
 	if added > 1 {
 		_ = p.ShowText(fmt.Sprintf("%d subtitles: press j in the player window to switch", added), 4000)
 	}
+	return nil
 }
 
 // subCandidates filters the server's /subs listing down to the sidecars of
@@ -794,9 +837,15 @@ func subCandidates(subs []string, name string) []string {
 }
 
 // SubCandidates lists the sidecar subtitles for video name (the /sub
-// listing): the same probe and ordering AttachSubs attaches from.
-func (p *Player) SubCandidates(name string) []string {
-	return subCandidates(p.subList(), name)
+// listing): the same probe and ordering AttachSubs attaches from. F1: the
+// probe error rides along — "no sidecar subtitles" must never stand in for
+// a listing that FAILED.
+func (p *Player) SubCandidates(name string) ([]string, error) {
+	subs, err := p.subList(time.Now().Add(listTimeout))
+	if err != nil {
+		return nil, err
+	}
+	return subCandidates(subs, name), nil
 }
 
 // AttachSub selects ONE sidecar subtitle for the CURRENT video (a sub-add
@@ -805,22 +854,33 @@ func (p *Player) AttachSub(name string) error {
 	return p.tell("sub-add", fmt.Sprintf("%s/sub/%s", p.base, url.PathEscape(name)), "select")
 }
 
-// subList fetches the server's subtitle listing; subtitles are best-effort
-// (python parity: a missing subtitle is not an error worth logging).
-func (p *Player) subList() []string {
-	resp, err := subClient.Get(p.base + "/subs")
+// listTimeout bounds the /subs probe when the caller brings no deadline
+// of its own (the /sub listing). The attach always brings one.
+const listTimeout = 5 * time.Second
+
+// subList fetches the server's subtitle listing. F1: the error is NOT
+// swallowed — a failed probe must be visible to the caller (the attach
+// retries it, the /sub listing says so).
+func (p *Player) subList(deadline time.Time) ([]string, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base+"/subs", nil)
 	if err != nil {
-		return nil
+		return nil, err
+	}
+	resp, err := subClient.Do(req)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, fmt.Errorf("server answered %s", resp.Status)
 	}
 	var subs []string
 	if err := json.NewDecoder(resp.Body).Decode(&subs); err != nil {
-		return nil
+		return nil, err
 	}
-	return subs
+	return subs, nil
 }
 
 // Poll samples player state every period into out until ctx is cancelled

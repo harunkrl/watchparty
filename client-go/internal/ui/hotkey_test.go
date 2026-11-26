@@ -71,9 +71,9 @@ func waitTells(t *testing.T, e *sync.Engine) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
-func (p *recPlayer) StartLoad(string) (string, error) { return "", nil }
-func (p *recPlayer) WaitLive(string, time.Time) bool  { return true }
-func (p *recPlayer) AttachSubs(string)                {}
+func (p *recPlayer) StartLoad(string) (string, error)   { return "", nil }
+func (p *recPlayer) WaitLive(string, time.Time) bool    { return true }
+func (p *recPlayer) AttachSubs(string, time.Time) error { return nil }
 
 // W1: on Windows bubbletea delivers ctrl+space as a NUL rune (KeyRunes),
 // not as "ctrl+@" — the room play/pause hotkey must work for both, and

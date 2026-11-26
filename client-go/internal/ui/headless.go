@@ -8,7 +8,6 @@ import (
 	"io"
 	"strings"
 	stdsync "sync"
-	"time"
 	"unicode/utf8"
 
 	"watchparty/client-go/internal/cmd"
@@ -78,18 +77,15 @@ func Run(nick string, api *room.Client, player *mpv.Player, engine *sync.Engine,
 			}
 		case cmd.Play:
 			fmt.Fprintf(out, "> playing %s\n", c.Arg) // client.py parity
-			// F6-A1: the settle (wait-for-live + subtitles) continues in the
-			// background — the headless loop must not stall for the whole
-			// load chain on a wedged mpv
 			if _, err := player.StartLoad(c.Arg); err != nil {
 				fmt.Fprintln(out, "> err:", err)
 				continue
 			}
-			go func(name string) {
-				if player.WaitLive(name, time.Now().Add(mpv.LoadWait)) {
-					player.AttachSubs(name)
-				}
-			}(c.Arg)
+			// F1: the sidecar attach is the ENGINE's job (the poll hook
+			// attaches it as soon as the file is live) — the headless
+			// private WaitLive+AttachSubs goroutine is gone: it attached
+			// nothing when the file went live late, and it could attach
+			// twice.
 			engine.OwnLoad(c.Arg) // our own load never echoes back; the engine must know (F3)
 			report(out, api.Post(room.Event{Type: "load", Name: c.Arg}))
 		case cmd.Queue:

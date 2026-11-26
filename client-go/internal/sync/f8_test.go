@@ -78,19 +78,19 @@ func (b *blockingPlayer) pausesSnapshot() []bool {
 	return append([]bool(nil), b.pauses...)
 }
 
-func (b *blockingPlayer) StartLoad(string) (string, error) { return "", nil }
-func (b *blockingPlayer) WaitLive(string, time.Time) bool  { return true }
-func (b *blockingPlayer) AttachSubs(string)                {}
-func (b *blockingPlayer) SetPause(p bool) error            { b.recordPause(p); return b.block() }
-func (b *blockingPlayer) Seek(t float64) error             { b.recordSeek(t); return b.block() }
-func (b *blockingPlayer) Speed(float64) error              { return nil }
-func (b *blockingPlayer) ShowText(string, int) error       { return nil }
-func (b *blockingPlayer) Pos() (float64, bool)             { return 0, false }
-func (b *blockingPlayer) SetVolume(d float64) error        { b.recordVols(d); return b.block() }
-func (b *blockingPlayer) ToggleMute() error                { return b.block() }
-func (b *blockingPlayer) AddSubDelay(d float64) error      { b.recordSub(d); return b.block() }
-func (b *blockingPlayer) SetSubDelay(v float64) error      { b.recordSub(v); return b.block() }
-func (b *blockingPlayer) ShowSubDelayHint() error          { return nil }
+func (b *blockingPlayer) StartLoad(string) (string, error)   { return "", nil }
+func (b *blockingPlayer) WaitLive(string, time.Time) bool    { return true }
+func (b *blockingPlayer) AttachSubs(string, time.Time) error { return nil }
+func (b *blockingPlayer) SetPause(p bool) error              { b.recordPause(p); return b.block() }
+func (b *blockingPlayer) Seek(t float64) error               { b.recordSeek(t); return b.block() }
+func (b *blockingPlayer) Speed(float64) error                { return nil }
+func (b *blockingPlayer) ShowText(string, int) error         { return nil }
+func (b *blockingPlayer) Pos() (float64, bool)               { return 0, false }
+func (b *blockingPlayer) SetVolume(d float64) error          { b.recordVols(d); return b.block() }
+func (b *blockingPlayer) ToggleMute() error                  { return b.block() }
+func (b *blockingPlayer) AddSubDelay(d float64) error        { b.recordSub(d); return b.block() }
+func (b *blockingPlayer) SetSubDelay(v float64) error        { b.recordSub(v); return b.block() }
+func (b *blockingPlayer) ShowSubDelayHint() error            { return nil }
 
 type logCap struct {
 	mu    sync.Mutex

@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.10.1 — a film that keeps its subtitles
+
+- client (sync): a film that takes longer to open still gets its
+  subtitles — the client attaches them as soon as the file is live,
+  instead of giving up after five seconds and playing the whole film
+  without them
+- client (sync): an attach that fails now says so in the system pane
+  (with the film and the reason) and keeps retrying, so a temporary
+  server hiccup no longer costs the film its subtitles for good
+- client (mpv): the subtitle listing and the attach report their
+  failures instead of swallowing them — a rejected attach is visible
+- client (ui): the bare /sub says when it could not reach the server
+  instead of claiming the film has no subtitles
+- client (ui): the F1 keys sheet names the `j` cycle: on a file with an
+  embedded subtitle track the sidecar is the last track, so one press
+  turns the subtitles off
+
 ## v1.10.0 — a room that waits for you
 
 - client (ui): an IDLE room no longer auto-loads the last film on launch.

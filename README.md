@@ -130,6 +130,10 @@ the mpv window** to pick their own language — subtitle choice is local,
 it never touches the sync layer. The plain `Movie.srt` (if present) is
 the default selected track.
 
+On a file that carries its own embedded subtitle track the sidecar is the
+**last** track: `j` walks sidecar → **off** → embedded → sidecar, so one
+press turns the subtitles off. `J` walks the other way.
+
 Chat is kept for late joiners too: the last 50 messages replay once to
 new connections (an SSE blip reconnect does not re-print them; a server
 restart clears history).
@@ -166,6 +170,8 @@ node tests/audit_server.mjs && node tests/audit2_server.mjs && node tests/audit3
 node tests/f1_server.mjs   # v1.3.3 server-hardening pins
 nix-shell -p mpv ffmpeg --run "node tests/f2_server.mjs"   # claim freshness + mechanical relay (real-client E2E)
 nix-shell -p mpv ffmpeg --run "node tests/stall_family.mjs"  # silent master / resume / mechanical pause
+nix-shell -p mpv ffmpeg --run "node tests/lobby.mjs"      # the lobby-first flows under a real pty (11 scenarios: idle card, live auto-load, refusals)
+nix-shell -p mpv ffmpeg --run "node tests/subs_e2e.mjs"   # the sidecar LANDS in mpv: selected track + live text in every load flow, incl. the slow-link leg
 ```
 
 ## Deployment (homelab)

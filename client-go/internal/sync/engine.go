@@ -28,6 +28,20 @@ const postQueueMax = 64
 // continueLoad waits for mpv to take the file (mirrors mpv.loadWait).
 const loadSettle = 5 * time.Second
 
+// F1: the sidecar attach policy. The FAST phase tries every poll tick
+// (one attempt each, ~6s in total); after that the SLOW phase keeps
+// retrying every subsSlowRetry while the file stays loaded — a server
+// restart or a temporary /subs failure must not cost the film its
+// subtitles for good (the round's whole point: the sidecar never
+// disappears silently). The failure log is rate-limited in the slow phase;
+// the fast phase logs every attempt (three lines, bounded).
+const (
+	subsFastAttempts = 3
+	subsSlowRetry    = 15 * time.Second
+	subsLogEvery     = time.Minute
+	subsAttachBudget = 10 * time.Second // the whole attach's deadline
+)
+
 // Smooth-sync band: inside (speedBand, Tolerance] the follower nudges mpv's
 // speed instead of issuing a visible seek; the clamp keeps the tempo change
 // inaudible (mpv audio-pitch-correction is on by default).
@@ -108,7 +122,9 @@ type Player interface {
 	// re-poll, never the drop-on-full events channel).
 	StartLoad(name string) (string, error)
 	WaitLive(name string, deadline time.Time) bool
-	AttachSubs(name string)
+	// F1: the attach REPORTS its failure (the /subs probe, a rejected
+	// sub-add) and honours ONE deadline for the whole run.
+	AttachSubs(name string, deadline time.Time) error
 	// F10 C4 (A10 W2-03): the /sub attach rides the personal tell lane —
 	// never a raw write on the caller's thread.
 	AttachSub(name string) error
@@ -207,6 +223,17 @@ type Engine struct {
 	endedAt    time.Time // follower: when we last posted 'ended' for the current file
 
 	lobby *Lobby // L1: the last-watched state while the room is idle (nil = no card)
+
+	// F1: the sidecar attach claim. The engine owns the attach for the file
+	// it loaded: the claim is taken under e.mu, the attach runs OFF the
+	// lock, and the POLL is the backstop — a load that goes live late (a
+	// slow link) still gets its subtitles.
+	subsFor      string    // the file the claim belongs to ("" = no claim)
+	subsDone     bool      // the sidecar is attached: no more tries for this file
+	subsBusy     bool      // an attach is in flight for subsFor
+	subsAttempts int       // the attempts spent for subsFor (the fast phase caps at subsFastAttempts)
+	subsLastTry  time.Time // the last attempt (the slow phase's gate)
+	subsLastLog  time.Time // the last SLOW-phase failure log (the rate limit)
 
 	dur          float64  // the locally known media duration (0 = unknown yet)
 	pendingPos   *float64 // a hello position waiting for the duration to clamp it
@@ -513,6 +540,10 @@ const (
 	tellPause tellKind = iota
 	tellSeek
 	tellSpeed
+	// F1: the automatic sidecar attach rides the SYNCED class: it is never
+	// dropped (the personal drop-oldest cannot touch it) and it coalesces
+	// to the latest (only the current file's attach matters).
+	tellSubAttachAll
 	tellVolume
 	tellMute
 	tellSubDelay
@@ -529,6 +560,8 @@ func (k tellKind) String() string {
 		return "seek"
 	case tellSpeed:
 		return "speed"
+	case tellSubAttachAll:
+		return "sub-attach-all"
 	case tellVolume:
 		return "volume"
 	case tellMute:
@@ -583,7 +616,7 @@ func (q *tellQueue) push(t tell) bool {
 	logDrop := false
 	q.mu.Lock()
 	switch t.kind {
-	case tellPause, tellSeek, tellSpeed:
+	case tellPause, tellSeek, tellSpeed, tellSubAttachAll:
 		// coalesce-to-latest, landed at the tail: the newest of the kind
 		// wins, the other kinds keep their relative order (F6-A3 precedent)
 		keep := q.items[:0]
@@ -747,6 +780,12 @@ func (e *Engine) execTell(t tell) {
 		err = e.Player.ShowText(t.s, t.ms)
 	case tellOSDHint:
 		err = e.Player.ShowSubDelayHint()
+	case tellSubAttachAll:
+		// F1: the attach runs OFF the lane and OFF the lock: the tell only
+		// carries the ORDER (never dropped, coalesced to the latest). The
+		// /subs probe and the sub-add must never make the room's pause or
+		// seek wait — the F8 law.
+		e.issueSubAttach(t.s)
 	case tellSubAttach:
 		err = e.Player.AttachSub(t.s)
 		if err == nil {
@@ -1117,6 +1156,11 @@ func (e *Engine) startLoad(name string) {
 	e.loadedAt = e.Clock.Now()
 	e.lastPos = nil // a new file starts at the head: the old scrub baseline is stale
 	e.dur = 0       // the new file's duration is unknown until mpv reports it
+	// F1: a new file owns a new attach claim (the old one's verdict would
+	// be stale). The in-flight flag stays: an attach for the PREVIOUS file
+	// is still running and the lane stays busy until it finishes.
+	e.subsFor, e.subsDone, e.subsAttempts = "", false, 0
+	e.subsLastTry = time.Time{}
 	// the old snapshot describes the PREVIOUS file: keeping it would make
 	// the follower chase a position that does not exist in this one (and
 	// the room could be paused for a "stall" that is just the new head)
@@ -1148,17 +1192,123 @@ func (e *Engine) startLoad(name string) {
 // continueLoad is the off-lock half of a file change (F6-A1): wait until
 // the file is live behind a GUARANTEED signal (WaitLive's own re-poll —
 // the mpv events channel DROPS under stall, so it can never be the
-// trigger), then clear the tempo nudge and attach subtitles. No e.mu is
+// trigger), then clear the tempo nudge and attach the subtitles. No e.mu is
 // held here.
 func (e *Engine) continueLoad(name string, deadline time.Time) {
 	if !e.Player.WaitLive(name, deadline) {
-		// shortcut: the speculative claim stays; a wedged mpv heals through
-		// the next load/hello (the room was told either way)
-		e.logf("mpv: load did not go live: %s", name)
+		// F1: the honest line — the film is not subtitle-less FOREVER: the
+		// poll backstop attaches the sidecar as soon as the file goes live.
+		e.logf("mpv: load did not go live within %s: %s — subtitles attach when it does", loadSettle, name)
 		return
 	}
 	e.setSpeed(1) // new file: clear any tempo nudge from the previous one (no lock held here)
-	e.Player.AttachSubs(name)
+	// F1: the attach rides the SAME claim and the SAME lane as the poll
+	// backstop — one file, one attach (mpv's sub-add is not idempotent: a
+	// second add would leave a DUPLICATE track).
+	e.tell(tell{kind: tellSubAttachAll, s: name})
+}
+
+// maybeAttachSubs orders the sidecar attach when the loaded file is live
+// and no attach is claimed (F1). The POLL is the backstop: a load that goes
+// live at 7s (a slow link) gets its subtitles here, long after WaitLive
+// gave up. The claim is taken at EXECUTION time (issueSubAttach), not
+// here: a coalesce-to-latest drop must not leave a stuck claim behind —
+// the next poll orders the attach again.
+func (e *Engine) maybeAttachSubs(s mpv.State) {
+	// caller holds e.mu
+	if e.Player == nil || e.loaded == "" || e.subsDone || e.subsBusy {
+		return
+	}
+	if s.Pos == nil || s.Dur <= 0 {
+		return // the file is not live yet: no position, no duration
+	}
+	if e.subsAttempts >= subsFastAttempts {
+		// the SLOW phase: one retry every subsSlowRetry while the file
+		// stays loaded. The gate reads the engine clock (never time.Now):
+		// the pins drive it with a fake clock.
+		if !e.subsLastTry.IsZero() && e.Clock.Since(e.subsLastTry) < subsSlowRetry {
+			return
+		}
+	}
+	e.tell(tell{kind: tellSubAttachAll, s: e.loaded})
+}
+
+// issueSubAttach claims the sidecar attach for name and runs it OFF the
+// lock. The claim is the single-attacher guarantee (F1): mpv's sub-add is
+// not idempotent — a second add of the same file leaves a DUPLICATE track.
+func (e *Engine) issueSubAttach(name string) {
+	e.mu.Lock()
+	if !e.claimSubAttach(name) {
+		e.mu.Unlock()
+		return
+	}
+	attempt := e.subsAttempts
+	e.mu.Unlock()
+	go e.runSubAttach(name, attempt)
+}
+
+// claimSubAttach takes the attach claim for name. The caller holds e.mu.
+// It returns false when the attach must not run (already claimed, already
+// done, or the slow phase has not waited its turn).
+func (e *Engine) claimSubAttach(name string) bool {
+	if name == "" || e.subsBusy || e.subsDone {
+		return false
+	}
+	// F1: only the LOADED file may be attached. A STALE order (a tell
+	// enqueued for the previous file) must never adopt its own name: A's
+	// sidecar would land on film B (the mpv sub-add always hits whatever
+	// is playing now).
+	if name != e.loaded {
+		return false
+	}
+	if e.subsFor != name {
+		// a new file: the claim starts over (F1 R5)
+		e.subsFor, e.subsDone, e.subsBusy, e.subsAttempts = name, false, false, 0
+		e.subsLastTry = time.Time{}
+	}
+	if e.subsAttempts >= subsFastAttempts && !e.subsLastTry.IsZero() &&
+		e.Clock.Since(e.subsLastTry) < subsSlowRetry {
+		// the slow phase waits for its turn (the poll hook gates it too)
+		return false
+	}
+	e.subsBusy = true
+	e.subsAttempts++
+	return true
+}
+
+// runSubAttach does the attach OFF the lock and reports the verdict: on
+// failure the claim is released (the next poll retries) and the failure is
+// VISIBLE (the F9 law — a silent no-subtitle is the defect this round
+// closes); on success the claim is marked done.
+func (e *Engine) runSubAttach(name string, attempt int) {
+	// The deadline is a WALL-clock bound, never the engine clock (a fake
+	// clock would freeze it in the past): the GATING around the attempt is
+	// what the pins drive, the deadline only bounds the I/O.
+	err := e.Player.AttachSubs(name, time.Now().Add(subsAttachBudget))
+	e.mu.Lock()
+	e.subsBusy = false
+	if e.subsFor != name {
+		// the file changed under us: the verdict belongs to a film we left
+		e.mu.Unlock()
+		return
+	}
+	e.subsLastTry = e.Clock.Now()
+	if err == nil {
+		e.subsDone = true
+		e.mu.Unlock()
+		return
+	}
+	// the fast phase logs every attempt (bounded at three lines); the slow
+	// phase is rate-limited to one line a minute.
+	fast := attempt <= subsFastAttempts
+	if fast {
+		e.logf("subs: %v (attempt %d/%d)", err, attempt, subsFastAttempts)
+	} else if e.subsLastLog.IsZero() || e.Clock.Since(e.subsLastLog) >= subsLogEvery {
+		// the slow phase: the pane must not become a ticker every 15s
+		e.subsLastLog = e.Clock.Now()
+		e.logf("subs: %v — retrying every %s", err, subsSlowRetry)
+	}
+	e.mu.Unlock()
 }
 
 // OwnLoad records a file the local user started outside the room-event
@@ -1170,6 +1320,10 @@ func (e *Engine) OwnLoad(name string) {
 	e.lobby = nil // L1 §4: the picker's own play clears the card too (OwnLoad bypasses startLoad)
 	e.loaded = name
 	e.loadedAt = e.Clock.Now()
+	// F1: the picker's own play owns a new attach claim (the poll hook
+	// attaches the sidecar for this file).
+	e.subsFor, e.subsDone, e.subsAttempts = "", false, 0
+	e.subsLastTry = time.Time{}
 	e.behind, e.autoPaused = 0, false
 	e.wasActive = false // same as load(): the new file owns the next EOF
 	e.lastPos = nil     // same as load(): the position jumped, the baseline is stale
@@ -1427,6 +1581,10 @@ func (e *Engine) OnMpvp(s mpv.State) {
 	if s.Dur > 0 {
 		e.dur = s.Dur // the locally known media duration (F1 clamp)
 	}
+	// F1: the attach backstop. The loaded file is live (a sample with a
+	// position and a duration) and no attach is claimed -> order one. A load
+	// that goes live at 7s (a slow link) gets its subtitles here.
+	e.maybeAttachSubs(s)
 	e.muted = s.Muted // the mute log names the state we expect (F5)
 	if s.Pos != nil { // F6-A2: SeekBy spends this, not an IPC round trip
 		p := *s.Pos

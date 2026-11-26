@@ -195,6 +195,14 @@ jobs:
           # room end to end, and a paused room must STAY paused when a
           # master joins later (the hello.p handoff). Same pty harness.
           tests/ci_retry.sh node tests/room_pause.mjs
+          # L1: the lobby's 11-scenario pty suite — it was NEVER wired into
+          # CI (pre-existing gap found in SUB-F1): idle-room card, live-room
+          # auto-load, the refusals and the invite lines.
+          tests/ci_retry.sh node tests/lobby.mjs
+          # F1: the sidecar must LAND in mpv — selected track + live text in
+          # all load flows, incl. the slow-link leg (a 7s /v/ head delay
+          # must not lose the subtitles).
+          tests/ci_retry.sh node tests/subs_e2e.mjs
 
       # F6/C3: the retry must not hide the flake — the failed run's logs
       # become an artifact, so the flake hunt finally has eyes.

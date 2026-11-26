@@ -37,6 +37,18 @@ type fakePlayer struct {
 	startLoads  int
 	attachCalls int
 
+	// F1 U9: the wedge can be per FILE — each file's WaitLive blocks on
+	// ITS channel (the stale-order race).
+	wedgeWaitBy map[string]chan struct{}
+
+	// F1: the attach pins need a load that never goes live, a loadfile
+	// that FAILS and an attach that fails (the failure must be visible
+	// and retried).
+	neverLive    bool
+	startLoadErr error
+	subsErr      error
+	attachNames  []string
+
 	// F8: when non-nil, Pos() blocks until the channel is closed — the
 	// wedged-round-trip probe for the lock-free pins.
 	posBlock chan struct{}
@@ -129,6 +141,9 @@ func (f *fakePlayer) StartLoad(name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startLoads++
+	if f.startLoadErr != nil {
+		return "", f.startLoadErr
+	}
 	return "v:" + name, nil
 }
 
@@ -136,8 +151,12 @@ func (f *fakePlayer) WaitLive(name string, deadline time.Time) bool {
 	f.mu.Lock()
 	err := f.loadErr // F6-A1: a failed load maps to not-going-live
 	w := f.wedgeWait
+	never := f.neverLive // F1: the file goes live LATE (the slow-link case)
+	if w == nil && f.wedgeWaitBy != nil {
+		w = f.wedgeWaitBy[name] // F1 U9: the wedge can be per FILE
+	}
 	f.mu.Unlock()
-	if err != nil {
+	if err != nil || never {
 		return false
 	}
 	if w != nil {
@@ -146,10 +165,21 @@ func (f *fakePlayer) WaitLive(name string, deadline time.Time) bool {
 	return true
 }
 
-func (f *fakePlayer) AttachSubs(name string) {
+// F1: the attach reports its failure — the engine owns the retry.
+func (f *fakePlayer) AttachSubs(name string, deadline time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attachCalls++
+	f.attachNames = append(f.attachNames, name)
+	return f.subsErr
+}
+
+// attachSnapshot returns the attach log safely (the attach runs on its own
+// goroutine).
+func (f *fakePlayer) attachSnapshot() (int, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attachCalls, append([]string(nil), f.attachNames...)
 }
 
 // AttachSub records the ask (F10 C4): the write itself is the tell lane's.
@@ -715,7 +745,7 @@ func TestLoadFailureLogged(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		got := hasLine(*logs, "mpv: load did not go live: nope.mkv")
+		got := hasLine(*logs, "mpv: load did not go live within 5s: nope.mkv — subtitles attach when it does")
 		mu.Unlock()
 		if got {
 			break
@@ -724,7 +754,7 @@ func TestLoadFailureLogged(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !hasLine(*logs, "> playing nope.mkv") || !hasLine(*logs, "mpv: load did not go live: nope.mkv") {
+	if !hasLine(*logs, "> playing nope.mkv") || !hasLine(*logs, "mpv: load did not go live within 5s: nope.mkv — subtitles attach when it does") {
 		t.Fatalf("failed load not surfaced: %v", *logs)
 	}
 }

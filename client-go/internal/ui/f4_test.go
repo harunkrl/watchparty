@@ -177,18 +177,18 @@ type matrixPlayer struct {
 	seeks  []float64
 }
 
-func (p *matrixPlayer) Load(string) error                { return nil }
-func (p *matrixPlayer) SetPause(v bool) error            { p.pauses = append(p.pauses, v); return nil }
-func (p *matrixPlayer) Seek(t float64) error             { p.seeks = append(p.seeks, t); return nil }
-func (p *matrixPlayer) Speed(float64) error              { return nil }
-func (p *matrixPlayer) ShowText(string, int) error       { return nil }
-func (p *matrixPlayer) ShowSubDelayHint() error          { return nil }
-func (p *matrixPlayer) Pos() (float64, bool)             { return 30, true } // the seek needs a position
-func (p *matrixPlayer) SetVolume(float64) error          { return nil }
-func (p *matrixPlayer) ToggleMute() error                { return nil }
-func (p *matrixPlayer) StartLoad(string) (string, error) { return "", nil }
-func (p *matrixPlayer) WaitLive(string, time.Time) bool  { return true }
-func (p *matrixPlayer) AttachSubs(string)                {}
+func (p *matrixPlayer) Load(string) error                  { return nil }
+func (p *matrixPlayer) SetPause(v bool) error              { p.pauses = append(p.pauses, v); return nil }
+func (p *matrixPlayer) Seek(t float64) error               { p.seeks = append(p.seeks, t); return nil }
+func (p *matrixPlayer) Speed(float64) error                { return nil }
+func (p *matrixPlayer) ShowText(string, int) error         { return nil }
+func (p *matrixPlayer) ShowSubDelayHint() error            { return nil }
+func (p *matrixPlayer) Pos() (float64, bool)               { return 30, true } // the seek needs a position
+func (p *matrixPlayer) SetVolume(float64) error            { return nil }
+func (p *matrixPlayer) ToggleMute() error                  { return nil }
+func (p *matrixPlayer) StartLoad(string) (string, error)   { return "", nil }
+func (p *matrixPlayer) WaitLive(string, time.Time) bool    { return true }
+func (p *matrixPlayer) AttachSubs(string, time.Time) error { return nil }
 
 // matrixMode is one context of the matrix: the state the user is in.
 type matrixMode struct {
