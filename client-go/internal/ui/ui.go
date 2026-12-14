@@ -46,6 +46,7 @@ const (
 	eqBars       = 40                     // vibe equalizer column budget (widest terminal)
 	eqPeriod     = 150 * time.Millisecond
 	zenDimAfter  = 15 * time.Minute // zen only: messages older than this fade out
+	wrapFloor    = 12               // wrapIndented's minimum line width; a chat prefix leaves it for the body
 )
 
 // resizeSettleMsg closes the A4 debounce window: the layout re-syncs once
@@ -83,6 +84,7 @@ const (
 type entry struct {
 	kind entryKind
 	nick string // chat only
+	own  bool   // chat only: the LOCAL echo (typed here). An inbound event never sets it, whatever the display name
 	text string
 	at   time.Time // chat only: timestamp gutter + same-nick grouping
 }
@@ -335,8 +337,18 @@ func (m Model) addEntry(e entry) Model {
 	return m
 }
 
+// logChat records an INBOUND chat line (SSE event): never ours, even when
+// the display name matches — the room layer already drops our own echoes by
+// sender id, and the roster is nick-unique.
 func (m Model) logChat(nick, text string) Model {
 	return m.addEntry(entry{kind: entChat, nick: nick, text: text, at: time.Now()})
+}
+
+// logOwn records the local echo of a line typed here (the server never
+// reflects our own chat back). Ownership comes from this call site, never
+// from the nickname: it decides the side in a two-person room.
+func (m Model) logOwn(text string) Model {
+	return m.addEntry(entry{kind: entChat, nick: m.nick, own: true, text: text, at: time.Now()})
 }
 
 func (m Model) logEvent(text string) Model {
@@ -979,7 +991,7 @@ func (m Model) submit() (Model, tea.Cmd) {
 			return m.failf("chat too long (max %d chars)", cmd.ChatMaxLen)
 		}
 		// local echo: the server never reflects our own chat back
-		m = m.logChat(m.nick, line)
+		m = m.logOwn(line)
 		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: line})
 	}
 	return m.dispatch(line)
@@ -993,7 +1005,7 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 		return m.logf("> %s", usageTUI), nil
 	}
 	if strings.HasPrefix(body, "/") {
-		m = m.logChat(m.nick, body)
+		m = m.logOwn(body)
 		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: body})
 	}
 	// Bare /play and bare /queue open the picker in the matching mode
@@ -1027,7 +1039,7 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 		return m.logf("> %s", usageTUI), nil
 	case cmd.Chat:
 		// local echo: the server never reflects our own chat back
-		m = m.logChat(m.nick, c.Arg)
+		m = m.logOwn(c.Arg)
 		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: c.Arg})
 	case cmd.List, cmd.Pick: // /list opens the picker too: a 2-line system strip is no place for a file dump
 		return m.openPicker(pickActPlay)
@@ -1335,8 +1347,7 @@ func (m Model) syncViewport() Model {
 // height the frame can afford before the menu borrows rows from it.
 func (m Model) layoutCore() (cw, vh int, showBar, showSys, showFooter bool) {
 	if !m.zen && m.dashOn() { // dashboard: the chat box owns the right column
-		_, r := m.dashGeom()
-		return r - 2, m.chatBase(), false, false, false
+		return m.chatWidth(), m.chatBase(), false, false, false
 	}
 	cw = m.contentWidth()
 	inner := m.height - frame.GetVerticalFrameSize()
@@ -1368,8 +1379,7 @@ func (m Model) layoutCore() (cw, vh int, showBar, showSys, showFooter bool) {
 // (A3-UI5 follow-up).
 func (m Model) layout() (cw, vh int, showBar, showSys, showFooter bool) {
 	if !m.zen && m.dashOn() { // dashboard: the chat box lives in the column
-		_, r := m.dashGeom()
-		return r - 2, m.chatBoxH(), false, false, false
+		return m.chatWidth(), m.chatBoxH(), false, false, false
 	}
 	cw, vh, showBar, showSys, showFooter = m.layoutCore()
 	// the L1 lobby card borrows rows above the input, same deal as the menu
@@ -1586,12 +1596,14 @@ func (m Model) dashGeom() (leftW, rightW int) {
 	return leftW, m.width - leftW - 1
 }
 
-// chatWidth is where conversation wraps: the right column's inner width
-// in dashboard mode, the frame width otherwise.
+// chatWidth is where conversation wraps and the ONE source of the chat
+// pane's width: the CHAT box's inner width in dashboard mode (box() pads one
+// column inside each border, as the SYSTEM box does), the frame's content
+// width otherwise. Layout, viewport and wrapping all read it here.
 func (m Model) chatWidth() int {
 	if !m.zen && m.dashOn() {
 		_, r := m.dashGeom()
-		return r - 2
+		return r - 4
 	}
 	return m.contentWidth()
 }
@@ -1895,7 +1907,7 @@ func (m Model) dashView() string {
 	avail := m.height - 3 // header + gap + hotbar
 	chatH := m.chatBoxH()
 	vp := m.vp
-	vp.Width, vp.Height = rightW-2, chatH
+	vp.Width, vp.Height = m.chatWidth(), chatH // the CHAT box's inner width: a line that ends here is never cut by box()
 
 	budget := avail - 7 // left-column rows under the band
 	watH := 2 + len(m.watcherLines())
@@ -2177,23 +2189,50 @@ func (m Model) inputSideHint(vp viewport.Model) string {
 
 // renderChatLines renders the human conversation: bright, word-wrapped,
 // never mixed with machine output. Consecutive messages from the same
-// nick within five minutes group under one timestamp + nickname.
+// nick AND the same side within five minutes group under one timestamp +
+// nickname (an inbound line never groups with our own, even under our name).
+// In a two-person room (exactly one visible peer) our own lines hug the
+// right edge and the other participant's stay left — the side is decided
+// here, from ownership, never from master/follower or from the nickname.
 func (m Model) renderChatLines() []string { return m.renderChatLinesAt(m.chatWidth()) }
+
+// twoPerson: the room holds us and exactly one visible peer.
+func (m Model) twoPerson() bool { return len(m.peers) == 1 }
+
+// hugRight pads a rendered line on the LEFT so it ends at the pane's right
+// edge (display columns; a line already at the edge is returned as is).
+func hugRight(line string, cw int) string {
+	if p := cw - lipgloss.Width(line); p > 0 {
+		return strings.Repeat(" ", p) + line
+	}
+	return line
+}
 
 func (m Model) renderChatLinesAt(cw int) []string {
 	var out []string
 	prevIdx := -1
 	faded := false // the group's head decides: a continuation inherits it
+	two := m.twoPerson()
 	for i, e := range m.log {
 		if e.kind != entChat {
 			continue
 		}
-		cont := prevIdx >= 0 && m.log[prevIdx].nick == e.nick &&
-			e.at.Sub(m.log[prevIdx].at) < 5*time.Minute
+		prev := entry{}
+		if prevIdx >= 0 {
+			prev = m.log[prevIdx]
+		}
+		cont := prevIdx >= 0 && prev.nick == e.nick && prev.own == e.own &&
+			e.at.Sub(prev.at) < 5*time.Minute
 		if !cont {
 			faded = m.zen && time.Since(e.at) > zenDimAfter
 		}
-		out = append(out, m.renderEntry(e, cw, cont, faded)...)
+		lines := m.renderEntry(e, cw, cont, faded)
+		if two && e.own {
+			for j := range lines {
+				lines[j] = hugRight(lines[j], cw)
+			}
+		}
+		out = append(out, lines...)
 		prevIdx = i
 	}
 	return out
@@ -2269,31 +2308,47 @@ func sysIcon(body string) (string, lipgloss.Style) {
 	return "· ", dim
 }
 
+// chatLabel is the nickname a chat line shows: cut to what the pane can
+// afford (display columns), and never blank — the server sends what it
+// sends, so an empty or zero-width nick gets a visible placeholder: the
+// head is never "HH:MM  " and the grouped anchor keeps its column.
+func chatLabel(nick string, maxW int) string {
+	if lipgloss.Width(nick) == 0 {
+		nick = "?"
+	}
+	return fitWidth(nick, maxW) // 1..maxW columns wide, so the prefix math below never goes negative
+}
+
 func (m Model) renderEntry(e entry, cw int, cont, faded bool) []string {
 	switch e.kind {
 	case entChat:
-		// first line: HH:MM + nick; grouped lines keep the message column but
-		// swap time+nick for a speaker-colored anchor (▏) — attribution without noise
+		// ONE stable body column: the head's "HH:MM nick " and the grouped
+		// line's anchor prefix are the same width, and a wrapped row starts there
+		// too (wrapIndented's width is the WHOLE line, prefix included).
+		// first line: HH:MM + nick; grouped lines keep the body column but swap
+		// time+nick for a speaker-colored anchor (▏) — attribution without noise
 		// zen only: a message older than zenDimAfter fades into the calm
 		// surface (the group head decides, a continuation inherits it).
 		// The whole line is dimmed, so the prefix carries no other color
 		// (an inner reset would end the dim mid-line).
+		// A nickname wider than the pane can afford is cut (display columns) so
+		// the body keeps wrapIndented's floor: panes are never under 20 cols.
+		shown := chatLabel(e.nick, max(1, cw-7-wrapFloor))
+		w := lipgloss.Width(shown) // >= 1: chatLabel never returns a blank
 		var prefix string
 		if faded {
-			prefix = e.at.Format("15:04") + " " + e.nick + " "
+			prefix = e.at.Format("15:04") + " " + shown + " "
 			if cont {
-				prefix = strings.Repeat(" ", 6) + " " + "▏" +
-					strings.Repeat(" ", lipgloss.Width(e.nick)-1) + " "
+				prefix = strings.Repeat(" ", 6) + "▏" + strings.Repeat(" ", w-1) + " "
 			}
 		} else {
-			who := nickStyle(e.nick).Render(e.nick)
+			who := nickStyle(e.nick).Render(shown) // the color follows the real nick, also when it is cut
 			prefix = timeStyle.Render(e.at.Format("15:04")) + " " + who + " "
 			if cont {
-				prefix = strings.Repeat(" ", 6) + " " +
-					nickStyle(e.nick).Render("▏") + strings.Repeat(" ", lipgloss.Width(e.nick)-1) + " "
+				prefix = strings.Repeat(" ", 6) + nickStyle(e.nick).Render("▏") + strings.Repeat(" ", w-1) + " "
 			}
 		}
-		lines := wrapIndented(e.text, cw-lipgloss.Width(prefix)-1, lipgloss.Width(prefix)+1, prefix)
+		lines := wrapIndented(e.text, cw, lipgloss.Width(prefix), prefix)
 		if faded {
 			for i := range lines {
 				lines[i] = dim.Render(lines[i])
@@ -2342,8 +2397,8 @@ func engineKind(text string) string {
 // indent spaces. A single word wider than the line is hard-cut with an
 // ellipsis (display-width aware, never overflows the frame).
 func wrapIndented(text string, width, indent int, first string) []string {
-	if width < 12 {
-		width = 12
+	if width < wrapFloor {
+		width = wrapFloor
 	}
 	empty := lipgloss.Width(first)
 	line, lw := first, empty
