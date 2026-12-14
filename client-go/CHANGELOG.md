@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.10.3 — clearer chat for two
+
+- client (ui): in a two-person room, your messages sit on the right and
+  incoming messages on the left. Each group has a separate time and sender
+  header, with a fixed outer rail that stays aligned as messages wrap
+- client (sync): includes the v1.10.1 subtitle improvements, so external
+  subtitles attach and retry even when a video takes longer to open
+- release: the Windows bundle downloads the pinned mpv archive directly
+  and verifies its repository-pinned SHA-256 before extraction
+
 ## v1.10.2 — a reliable lobby release check
 
 - release: the lobby test now verifies that `/invite` adds a visible invite

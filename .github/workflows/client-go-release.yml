@@ -15,7 +15,7 @@ on:
 
 env:
   # pinned mpv daily build (shinchiro date tags): same tag => same bytes,
-  # verified against the GitHub asset digest at download time. Bump the
+  # verified against the repository-pinned SHA-256 at download time. Bump the
   # tag to refresh the bundled player — never build from "latest".
   # The Windows bundle's mpv build. ROTATION IS MANUAL: to ship a newer
   # mpv, download the new mpv-winbuild asset, sha256 it, and update BOTH
@@ -198,7 +198,7 @@ jobs:
       # "command not found" and the release went RED.)
       - name: install the pack tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full jq
+          sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full
         timeout-minutes: 5
       - name: assemble zips + windows mpv bundle
         run: |
@@ -218,12 +218,9 @@ jobs:
           # friend bundle: portable mpv next to the exe (plan Q2), pinned to
           # MPV_TAG and checked against the digest vetted IN THE REPO — a
           # repackaged download must fail
-          tagged=$(curl -sL \
-            "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/$MPV_TAG")
-          pick='mpv-x86_64-[0-9]' # plain x86_64; -v3- needs AVX-512, excluded
-          url=$(echo "$tagged" | jq -r --arg re "$pick" \
-            '.assets[] | select(.name | test($re))
-             | .browser_download_url' | head -1)
+          # v1.10.3: the asset is fetched by its standard download path,
+          # built from the repo pin — no GitHub REST asset listing (the
+          # v1.10.2 release got a response without .assets and died on it).
           # A7-m2-03: the vetted digest lives IN THE REPO. The old check
           # read the expected sha256 from the SAME api response that hands
           # out the url, so a replaced upstream asset passed its own check;
@@ -231,23 +228,38 @@ jobs:
           digest_file=.github/workflows/mpv-bundle.sha256
           want=$(awk '!/^#/ && NF {print $1; exit}' "$digest_file")
           wantname=$(awk '!/^#/ && NF {print $2; exit}' "$digest_file")
-          # m2-507: this used to be `test -n "$url" && test ...` — an
-          # AND-list is exempt from set -e, so a missing asset failed
-          # silently into a confusing curl/sha256 error below
-          if [ -z "$url" ]; then
-            echo "no mpv asset matched tag=$MPV_TAG pick=$pick" >&2
-            exit 1
-          fi
           if [ -z "$want" ] || [ -z "$wantname" ]; then
             echo "no vetted mpv digest in $digest_file" >&2
             exit 1
           fi
-          if [ "$(basename "$url")" != "$wantname" ]; then
-            echo "the mpv asset changed: $(basename "$url") != $wantname" >&2
-            echo "re-vet it and update $digest_file" >&2
-            exit 1
-          fi
-          curl -sL -o /tmp/mpv.7z "$url"
+          # the pin names the non-v3 x86_64 archive of THIS tag (wider CPU
+          # compatibility: architecture-specific -v3- builds are excluded),
+          # and nothing else is ever fetched: no listing, no fallback, no
+          # other path — all checked before any network
+          case "$wantname" in
+            mpv-x86_64-"$MPV_TAG"-*.7z) ;;
+            *)
+              echo "the pinned mpv asset is not" \
+                "mpv-x86_64-$MPV_TAG-*.7z: $wantname" >&2
+              echo "re-vet it and update $digest_file and MPV_TAG" >&2
+              exit 1
+              ;;
+          esac
+          case "$wantname" in
+            *[!A-Za-z0-9._-]*)
+              echo "the pinned mpv asset name may only use" \
+                "[A-Za-z0-9._-]: $wantname" >&2
+              exit 1
+              ;;
+          esac
+          url="https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$MPV_TAG/$wantname"
+          # bounded budgets, and a failed HTTP status is an error: --retry
+          # covers transient trouble only (a definite 404 is not retried);
+          # --retry-max-time caps when retries may start — a transfer that
+          # already began under --max-time can still end after it
+          curl -fsSL --connect-timeout 15 --max-time 120 \
+            --retry 3 --retry-max-time 180 --retry-connrefused \
+            -o /tmp/mpv.7z "$url"
           echo "$want  /tmp/mpv.7z" | sha256sum -c -
           7z x -y /tmp/mpv.7z -o/tmp/mpv-portable >/dev/null
           mkdir /tmp/bundle
