@@ -2189,20 +2189,35 @@ func (m Model) inputSideHint(vp viewport.Model) string {
 
 // renderChatLines renders the human conversation: bright, word-wrapped,
 // never mixed with machine output. Consecutive messages from the same
-// nick AND the same side within five minutes group under one timestamp +
-// nickname (an inbound line never groups with our own, even under our name).
-// In a two-person room (exactly one visible peer) our own lines hug the
-// right edge and the other participant's stay left — the side is decided
-// here, from ownership, never from master/follower or from the nickname.
+// nick AND the same side within five minutes form a group under ONE
+// "HH:MM nick" header row (an inbound line never groups with our own, even
+// under our name); the bodies follow below it, each between the side's
+// fixed rail and the pane.
+// In a two-person room (exactly one visible peer) our own groups sit at the
+// right rail and the other participant's at the left one — the side is
+// decided here, from ownership, never from master/follower or the nickname.
 func (m Model) renderChatLines() []string { return m.renderChatLinesAt(m.chatWidth()) }
+
+// Chat row geometry: a body row's colored rail and the gap before its text.
+// Left side:  rail, gap, text from column chatIndent to the pane's edge.
+// Right side: text up to column cw-chatIndent-1, gap, rail at the pane's last
+// column. A group header sits in the same text columns (it starts at
+// chatIndent on the left, ends at cw-chatIndent-1 on the right) — aligned
+// with the bodies, not with the pane border.
+const (
+	chatGapW   = 1            // between a rail and the text
+	chatIndent = 1 + chatGapW // the text column: rail + gap
+	railLeft   = "▏"
+	railRight  = "▕"
+)
 
 // twoPerson: the room holds us and exactly one visible peer.
 func (m Model) twoPerson() bool { return len(m.peers) == 1 }
 
-// hugRight pads a rendered line on the LEFT so it ends at the pane's right
-// edge (display columns; a line already at the edge is returned as is).
-func hugRight(line string, cw int) string {
-	if p := cw - lipgloss.Width(line); p > 0 {
+// hugRight pads a rendered line on the LEFT so it ends at column w
+// (display columns; a line already there is returned as is).
+func hugRight(line string, w int) string {
+	if p := w - lipgloss.Width(line); p > 0 {
 		return strings.Repeat(" ", p) + line
 	}
 	return line
@@ -2212,7 +2227,6 @@ func (m Model) renderChatLinesAt(cw int) []string {
 	var out []string
 	prevIdx := -1
 	faded := false // the group's head decides: a continuation inherits it
-	two := m.twoPerson()
 	for i, e := range m.log {
 		if e.kind != entChat {
 			continue
@@ -2226,13 +2240,7 @@ func (m Model) renderChatLinesAt(cw int) []string {
 		if !cont {
 			faded = m.zen && time.Since(e.at) > zenDimAfter
 		}
-		lines := m.renderEntry(e, cw, cont, faded)
-		if two && e.own {
-			for j := range lines {
-				lines[j] = hugRight(lines[j], cw)
-			}
-		}
-		out = append(out, lines...)
+		out = append(out, m.renderEntry(e, cw, cont, faded)...)
 		prevIdx = i
 	}
 	return out
@@ -2308,53 +2316,71 @@ func sysIcon(body string) (string, lipgloss.Style) {
 	return "· ", dim
 }
 
-// chatLabel is the nickname a chat line shows: cut to what the pane can
-// afford (display columns), and never blank — the server sends what it
-// sends, so an empty or zero-width nick gets a visible placeholder: the
-// head is never "HH:MM  " and the grouped anchor keeps its column.
+// chatLabel is the nickname a group header shows: cut to what the header
+// row can afford (display columns), and never blank — the server sends what
+// it sends, so an empty or zero-width nick gets a visible placeholder.
 func chatLabel(nick string, maxW int) string {
 	if lipgloss.Width(nick) == 0 {
 		nick = "?"
 	}
-	return fitWidth(nick, maxW) // 1..maxW columns wide, so the prefix math below never goes negative
+	return fitWidth(nick, maxW) // 1..maxW columns wide
+}
+
+// chatHeader is a group's "HH:MM nick" row: dim time + speaker-colored
+// nick, placed in the side's text columns. zen only: a faded group's whole
+// row is dimmed, so it carries no other color (an inner reset would end the
+// dim mid-row).
+func chatHeader(e entry, cw int, right, faded bool) string {
+	label := chatLabel(e.nick, max(1, cw-2*chatIndent-6)) // "HH:MM " + label must fit the text columns
+	var head string
+	if faded { // no inner color: a reset would end the dim mid-row
+		head = e.at.Format("15:04") + " " + label
+	} else {
+		head = timeStyle.Render(e.at.Format("15:04")) + " " + nickStyle(e.nick).Render(label) // the color follows the real nick, also when it is cut
+	}
+	if right {
+		head = hugRight(head, cw-chatIndent)
+	} else {
+		head = strings.Repeat(" ", chatIndent) + head
+	}
+	if faded {
+		head = dim.Render(head)
+	}
+	return head
+}
+
+// chatBodies wraps one message into body rows of a side. The rail and its
+// gap are reserved BEFORE wrapping (wrapIndented keeps its semantics), so
+// every row of the side carries its rail at the same column — whatever the
+// message's length — and a right-side row's text ends just before the gap.
+func chatBodies(e entry, cw int, right, faded bool) []string {
+	rows := wrapIndented(e.text, cw-chatIndent, 0, "")
+	for i, r := range rows {
+		switch {
+		case faded && right:
+			rows[i] = dim.Render(hugRight(r, cw-chatIndent) + " " + railRight)
+		case faded:
+			rows[i] = dim.Render(railLeft + " " + r)
+		case right:
+			rows[i] = hugRight(r, cw-chatIndent) + " " + nickStyle(e.nick).Render(railRight)
+		default:
+			rows[i] = nickStyle(e.nick).Render(railLeft) + " " + r
+		}
+	}
+	return rows
 }
 
 func (m Model) renderEntry(e entry, cw int, cont, faded bool) []string {
 	switch e.kind {
 	case entChat:
-		// ONE stable body column: the head's "HH:MM nick " and the grouped
-		// line's anchor prefix are the same width, and a wrapped row starts there
-		// too (wrapIndented's width is the WHOLE line, prefix included).
-		// first line: HH:MM + nick; grouped lines keep the body column but swap
-		// time+nick for a speaker-colored anchor (▏) — attribution without noise
 		// zen only: a message older than zenDimAfter fades into the calm
 		// surface (the group head decides, a continuation inherits it).
-		// The whole line is dimmed, so the prefix carries no other color
-		// (an inner reset would end the dim mid-line).
-		// A nickname wider than the pane can afford is cut (display columns) so
-		// the body keeps wrapIndented's floor: panes are never under 20 cols.
-		shown := chatLabel(e.nick, max(1, cw-7-wrapFloor))
-		w := lipgloss.Width(shown) // >= 1: chatLabel never returns a blank
-		var prefix string
-		if faded {
-			prefix = e.at.Format("15:04") + " " + shown + " "
-			if cont {
-				prefix = strings.Repeat(" ", 6) + "▏" + strings.Repeat(" ", w-1) + " "
-			}
-		} else {
-			who := nickStyle(e.nick).Render(shown) // the color follows the real nick, also when it is cut
-			prefix = timeStyle.Render(e.at.Format("15:04")) + " " + who + " "
-			if cont {
-				prefix = strings.Repeat(" ", 6) + nickStyle(e.nick).Render("▏") + strings.Repeat(" ", w-1) + " "
-			}
+		right := m.twoPerson() && e.own
+		var lines []string
+		if !cont { // a group's first message opens with its header row
+			lines = append(lines, chatHeader(e, cw, right, faded))
 		}
-		lines := wrapIndented(e.text, cw, lipgloss.Width(prefix), prefix)
-		if faded {
-			for i := range lines {
-				lines[i] = dim.Render(lines[i])
-			}
-		}
-		return lines
+		return append(lines, chatBodies(e, cw, right, faded)...)
 	case entEngine:
 		body := strings.TrimPrefix(e.text, "> ")
 		icon, style := sysIcon(body)

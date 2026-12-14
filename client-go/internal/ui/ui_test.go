@@ -319,14 +319,25 @@ func TestScrollPgUpPgDown(t *testing.T) {
 	for i := 0; i < 30; i++ { // chat history is the scrollable reading surface
 		m = upd(t, m, room.Event{Type: "chat", Nick: "t", Text: fmt.Sprintf("line-%02d", i)})
 	}
+	// one page per key (the viewport's height), then on to the top: the
+	// history is a header row + 30 bodies, so the top may be a second page away
+	bottom := m.vp.YOffset
 	m = upd(t, m, tea.KeyMsg{Type: tea.KeyPgUp})
+	if want := max(0, bottom-m.vp.Height); want == bottom || m.vp.YOffset != want {
+		t.Fatalf("pgup must scroll exactly one page: YOffset=%d, want %d (bottom %d, height %d)", m.vp.YOffset, want, bottom, m.vp.Height)
+	}
+	for presses := 1; m.vp.YOffset != 0 && presses <= 4; presses++ {
+		m = upd(t, m, tea.KeyMsg{Type: tea.KeyPgUp})
+	}
 	if m.vp.YOffset != 0 {
 		t.Fatalf("pgup did not reach the top (YOffset=%d)", m.vp.YOffset)
 	}
 	if !strings.Contains(m.View(), "line-00") {
 		t.Fatalf("scrolled view misses oldest line (YOffset=%d)", m.vp.YOffset)
 	}
-	m = upd(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+	for presses := 0; !m.vp.AtBottom() && presses <= 4; presses++ {
+		m = upd(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+	}
 	if !m.vp.AtBottom() {
 		t.Fatalf("pgdown did not return to bottom (YOffset=%d)", m.vp.YOffset)
 	}
@@ -646,20 +657,25 @@ func TestChatTimestampsGroupSameNick(t *testing.T) {
 	m = m.logChat("ada", "two")
 	m = m.logChat("bo", "three")
 	lines := m.renderChatLines()
-	if len(lines) != 3 {
+	if len(lines) != 5 { // header + "one" + "two" (one group), header + "three"
 		t.Fatalf("lines: %q", lines)
 	}
-	if strings.Contains(lines[1], "ada") {
-		t.Fatalf("grouped continuation must hide the nick: %q", lines[1])
+	if !strings.Contains(lines[0], "ada") || !strings.Contains(lines[3], "bo") {
+		t.Fatalf("group headers must name the sender: %q", lines)
 	}
-	if !strings.Contains(lines[0], "ada") || !strings.Contains(lines[2], "bo") {
-		t.Fatalf("timestamps/nicks missing: %q", lines)
+	for _, i := range []int{0, 3} {
+		if !strings.Contains(lines[i], ":") || strings.Contains(lines[i], "▏") {
+			t.Fatalf("header %d must be the HH:MM row without a rail: %q", i, lines[i])
+		}
 	}
-	if !strings.Contains(lines[0], ":") || !strings.Contains(lines[2], ":") {
-		t.Fatalf("first lines lack the HH:MM gutter: %q", lines)
+	if n := strings.Count(strings.Join(lines, "\n"), "ada"); n != 1 {
+		t.Fatalf("a group names its sender exactly once, found %d: %q", n, lines)
 	}
-	if !strings.Contains(lines[1], "▏") { // grouped line: speaker anchor, no repeated time
-		t.Fatalf("grouped continuation lacks the anchor: %q", lines[1])
+	for _, i := range []int{1, 2, 4} { // bodies: the rail, no repeated time or nick
+		if !strings.Contains(lines[i], "▏") || strings.Contains(lines[i], ":") ||
+			strings.Contains(lines[i], "ada") || strings.Contains(lines[i], "bo") {
+			t.Fatalf("body %d must be a railed row without the header's time or nick: %q", i, lines[i])
+		}
 	}
 }
 
@@ -1130,14 +1146,18 @@ func TestZenDimsOldMessages(t *testing.T) {
 	m.zen = true
 	m.log = log
 	lines := m.renderChatLines()
-	if len(lines) != 2 {
+	if len(lines) != 4 { // two groups (30 minutes apart): header + body each
 		t.Fatalf("chat lines: %q", lines)
 	}
-	if !strings.Contains(lines[0], code) {
-		t.Fatalf("the old message must be dim in zen: %q", lines[0])
+	for _, i := range []int{0, 1} { // the old message's whole group, header included
+		if !strings.Contains(lines[i], code) {
+			t.Fatalf("the old message must be dim in zen: %q", lines[i])
+		}
 	}
-	if strings.Contains(lines[1], code) {
-		t.Fatalf("the fresh message must stay bright in zen: %q", lines[1])
+	for _, i := range []int{2, 3} {
+		if strings.Contains(lines[i], code) {
+			t.Fatalf("the fresh message must stay bright in zen: %q", lines[i])
+		}
 	}
 	// the normal layout never dims
 	m2 := New("t", nil, nil, false, nil)
@@ -1190,27 +1210,31 @@ func TestZenContinuationInheritsHeadState(t *testing.T) {
 	m.zen = true
 	m.log = log
 	lines := m.renderChatLines()
-	if len(lines) != 2 {
+	if len(lines) != 3 { // one group: its header and both bodies
 		t.Fatalf("chat lines: %q", lines)
 	}
-	if strings.Contains(lines[0], code) {
-		t.Fatalf("the 14-minute head must stay bright: %q", lines[0])
-	}
-	if strings.Contains(lines[1], code) {
-		t.Fatalf("the continuation must inherit the bright head: %q", lines[1])
+	for _, l := range lines {
+		if strings.Contains(l, code) {
+			t.Fatalf("the 14-minute head and its continuation must stay bright: %q", lines)
+		}
 	}
 
 	// the other way round: a dim head drags its tail down, even when the
-	// tail would be bright on its own (head -19.5min, tail -14.6min:
-	// same group, the tail inside the 15-minute window alone)
+	// tail would be bright on its own (head -16min, tail -14min: the same
+	// group, two minutes apart)
 	log2 := []entry{
-		{kind: entChat, nick: "bo", text: "head", at: time.Now().Add(-19500 * time.Second)},
-		{kind: entChat, nick: "bo", text: "tail", at: time.Now().Add(-14600 * time.Second)},
+		{kind: entChat, nick: "bo", text: "head", at: time.Now().Add(-16 * time.Minute)},
+		{kind: entChat, nick: "bo", text: "tail", at: time.Now().Add(-14 * time.Minute)},
 	}
 	m.log = log2
 	lines = m.renderChatLines()
-	if !strings.Contains(lines[0], code) || !strings.Contains(lines[1], code) {
-		t.Fatalf("the continuation must inherit the dim head: %q", lines)
+	if len(lines) != 3 {
+		t.Fatalf("chat lines: %q", lines)
+	}
+	for _, l := range lines {
+		if !strings.Contains(l, code) {
+			t.Fatalf("the continuation must inherit the dim head: %q", lines)
+		}
 	}
 }
 
