@@ -7,8 +7,9 @@
 //   - an IDLE room (<= 1 nick: that one entry is always us) shows a
 //     "last watched" card and waits for an explicit resume (P1), and a
 //     load event hands the room over and clears the card (P3).
-// P4 pins the invite line, the /invite re-print and the two visible
-// refusals.
+// P4 pins the invite line, the /invite re-print (a controlled hello: the
+// SYSTEM box must log the exact invite line once more, then again after a
+// marker) and the two visible refusals.
 //
 // The clients run under a REAL pty (script, util-linux) and the suite
 // answers the terminal capability queries (OSC 11, CSI 6n, ...) like a
@@ -66,10 +67,9 @@ const log = (...a) => console.log(`[${((Date.now() - T0) / 1000).toFixed(1)}s]`,
 //                "no invite address yet — waiting for the server hello"
 const CARD_RE = /last watched/i;
 const INVITE_RE = /invite:\s*https?:\/\//gi;
-// the re-print can land as the WRAPPED CONTINUATION of the same line (the
-// system pane wraps "invite: <url> or <urlAlt>" onto a second row), so
-// the re-print check accepts the continuation too.
-const INVITE_ANY_RE = /invite:\s*https?:\/\/|or https?:\/\//gi;
+// the /invite re-print oracle's address: short enough to stay on ONE SYSTEM
+// row at the fixed 200-col pty, badge included; nothing ever requests it
+const FIXTURE_INVITE = 'http://invite.test';
 const NO_RESUME_RE = /nothing to resume|no last-watched/i;
 const NO_INVITE_RE = /no invite address|invite address|waiting for the server hello/i;
 
@@ -160,6 +160,73 @@ function readFrom(file, pos) {
   } finally {
     closeSync(fd);
   }
+}
+
+// ------------------------------------------------------ the rendered pane
+// Bubble Tea's frame contract on this fixed pty (alt screen): a flush starts
+// with CSI H, a painted row ends with CRLF, an unchanged row is a bare LF and a
+// complete flush ends with the cursor position (a shorter frame is followed
+// by EraseScreenBelow). Only CHANGED rows are ever written, so byte counts cannot tell a re-print from a repaint (the v1.10.1
+// release gate went red on that): the oracle counts entries on the rebuilt
+// screen instead.
+const CSI_H = '\x1b[H';
+const CURSOR_POS = /\x1b\[\d*;H$/;
+function screenOf(bytes) {
+  const rows = [];
+  for (let at = bytes.indexOf(CSI_H); at >= 0; at = bytes.indexOf(CSI_H, at + 3)) {
+    const next = bytes.indexOf(CSI_H, at + 3);
+    let body = next < 0 ? bytes.slice(at + 3) : bytes.slice(at + 3, next);
+    if (next < 0 && !CURSOR_POS.test(body)) break; // cut by a read boundary: not complete yet
+    body = body.replace(CURSOR_POS, '');
+    const erase = /\x1b\[J$/.test(body); // EraseScreenBelow: this frame is shorter than the last one
+    const lines = body.replace(/\x1b\[J$/, '').split(/\r\n|\n/);
+    lines.forEach((raw, i) => {
+      if (raw !== '') rows[i] = stripAnsi(raw).replace(/\s+$/, ''); // '' = an unchanged row
+    });
+    if (erase) rows.length = lines.length; // the erased tail is gone from the model too
+    if (next < 0) break;
+  }
+  return rows;
+}
+// the SYSTEM box's row texts (only it has the ▏ gutter)
+const systemRows = (bytes) => screenOf(bytes).map((r) => /^│ ▏(.*?)(?:│|$)/.exec(r)?.[1]?.trimEnd()).filter(Boolean);
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// the exact fixture line as ONE row, alone or with the whole collapse badge "(N)" (N+1 entries)
+const FIXTURE_ROW_RE = new RegExp(`^· invite: ${escapeRe(FIXTURE_INVITE)}(?:\\s+\\((\\d+)\\))?$`);
+// a reconnect logs these BEFORE its own hello re-prints the invite
+const RECONNECT_RE = /connection closed|\[conn\]|reconnected after/;
+const inviteCount = (rows) => rows.reduce((n, t) => {
+  const m = FIXTURE_ROW_RE.exec(t); // alone = 1 entry, badge "(N)" = N+1
+  return n + (m ? Number(m[1] || 0) + 1 : 0);
+}, 0);
+// the invite count strictly after "→ Marker joined" (0 without a marker)
+const afterMarkerCount = (rows) => {
+  const at = rows.indexOf('→ Marker joined');
+  return at < 0 ? 0 : inviteCount(rows.slice(at + 1));
+};
+
+// reprint sends /invite and waits for the exact line to be logged once more:
+// repaints and layout shifts add no row, so only a real entry moves the
+// count; a reconnect's hello would also print it, so a new reconnect marker or
+// a second /events subscription fails the wait. afterMarker: the count after
+// "→ Marker joined" must grow as well (the new line lands after it).
+async function reprint(fx, client, rows, what, afterMarker = false) {
+  const pre = rows();
+  const before = inviteCount(pre);
+  const after = afterMarkerCount(pre);
+  const markers = pre.filter((t) => RECONNECT_RE.test(t)).length;
+  client.stdin.write('/invite\r');
+  const seen = await waitUntil(() => {
+    const now = rows();
+    return fx.subscriptions > 1
+      ? { dup: true }
+      : inviteCount(now) > before && (!afterMarker || afterMarkerCount(now) > after) && now.filter((t) => RECONNECT_RE.test(t)).length === markers
+        ? now
+        : null;
+  }, 15000, what).catch((e) => {
+    throw new Error(`${e.message} — SYSTEM rows: ${rows().join(' | ')}`);
+  });
+  assert.ok(!seen.dup, 'the client re-subscribed to /events: a reconnect hello, not /invite, re-printed the invite');
 }
 
 // ------------------------------------------------------- the mpv plumbing
@@ -592,6 +659,13 @@ await scenario('[L1-6] a paused live room: the joiner lands at the room position
 // ================================================== P4: the invite + refusals
 // The hello prints the invite line, /invite re-prints it, and the two
 // refusals are VISIBLE (a silent no-op is a bug — the F9 yardstick).
+//
+// The re-print is pinned on a CONTROLLED hello (the real server still proves
+// its hello carries an invite, and the empty-enter refusal stays on it).
+// Order: the hello rides the /events subscription; the first /invite only
+// needs the line logged once more (collapsed into the hello's line or as its
+// own); then a join event on the SAME stream — dispatched in order — is seen
+// RENDERED before the second /invite, which must land after it.
 await scenario('[L1-4] the invite line, the /invite re-print and the refusals', async () => {
   const srv = await startServer(null);
   const outFile = join(srv.dir, 'a.tui');
@@ -600,31 +674,69 @@ await scenario('[L1-4] the invite line, the /invite re-print and the refusals', 
   const aPid = await childPid(a.pid);
   await waitUntil(() => mpvSocket(aPid), 15000, 'the mpv socket');
 
-  // the hello prints "invite: <url>" in the system pane
+  // the server's hello prints "invite: <url>" in the system pane
   await waitUntil(() => countMatches(flat(readFileSync(outFile, 'utf8')), INVITE_RE) >= 1, 20000, 'the invite line');
   log('the hello printed the invite line');
 
-  // the repaint noise: an idle client rewrites the system pane only when
-  // its content changes. Measure the idle rate, then demand MORE invite
-  // lines after /invite than the idle rate predicts.
-  const c0 = countMatches(readFileSync(outFile, 'utf8'), INVITE_RE);
-  await sleep(3000);
-  const idle = countMatches(readFileSync(outFile, 'utf8'), INVITE_RE) - c0;
-  const before = a.bytes;
-  a.stdin.write('/invite\r');
-  await waitUntil(
-    () => countMatches(readFrom(outFile, before), INVITE_ANY_RE) > idle,
-    15000,
-    'the /invite re-print'
-  );
-  log('the /invite re-printed the invite line');
-
   // the empty enter with NO lobby is a visible refusal
-  const before2 = a.bytes;
+  const before = a.bytes;
   a.stdin.write('\r');
-  await waitUntil(() => NO_RESUME_RE.test(flat(readFrom(outFile, before2))), 15000, 'the resume refusal');
+  await waitUntil(() => NO_RESUME_RE.test(flat(readFrom(outFile, before))), 15000, 'the resume refusal');
   log('the empty enter refused visibly (no lobby)');
+
+  const fx = await inviteResponder(FIXTURE_INVITE);
+  try {
+    const fxFile = join(srv.dir, 'fx.tui');
+    const c = startClient(fx.base, fxFile, 'Ada');
+    procs.push(c);
+    const cPid = await childPid(c.pid);
+    await waitUntil(() => mpvSocket(cPid), 15000, 'the fixture mpv socket');
+    const rows = () => systemRows(readFileSync(fxFile, 'utf8'));
+    await waitUntil(() => inviteCount(rows()) >= 1, 20000, 'the fixture invite row');
+    await reprint(fx, c, rows, 'the /invite re-print');
+    log(`the /invite re-print: "${FIXTURE_INVITE}" logged once more`);
+    fx.push({ type: 'join', nick: 'Marker' });
+    await waitUntil(() => rows().includes('→ Marker joined'), 15000, 'the marker row');
+    await reprint(fx, c, rows, 'the /invite re-print after the marker', true);
+    assert.equal(fx.subscriptions, 1, 'the client opened /events more than once');
+    log('the /invite re-print after the marker: its own row');
+  } finally {
+    await fx.close();
+  }
 });
+
+// inviteResponder plays a server whose hello rides every /events
+// subscription (counted: the client must never open a second one here); the
+// stream then stays open and carries only what push() sends.
+async function inviteResponder(invite) {
+  let stream;
+  const fx = {
+    base: '',
+    subscriptions: 0,
+    push: (ev) => stream.write(`data: ${JSON.stringify(ev)}\n\n`),
+    close: () => new Promise((r) => {
+      stream?.end();
+      server.close(r);
+      server.closeAllConnections();
+    }),
+  };
+  const server = createServer((req, res) => {
+    if (req.url.startsWith('/events')) {
+      fx.subscriptions++;
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      stream = res;
+      res.write(`data: ${JSON.stringify({ type: 'hello', now: '', queue: [], roster: ['Ada'], p: false, invite })}\n\n`);
+      return;
+    }
+    const files = req.url.startsWith('/files');
+    res.writeHead(req.method === 'POST' ? 204 : files ? 200 : 404, files ? { 'content-type': 'application/json' } : {});
+    res.end(files ? '["movie.mp4"]' : undefined);
+  });
+  const port = portCounter++;
+  await new Promise((r) => server.listen(port, '127.0.0.1', r));
+  fx.base = `http://127.0.0.1:${port}`;
+  return fx;
+}
 
 // the invite refusal needs a hello WITHOUT an invite address: the server
 // always knows its own address, so a tiny RESPONDER plays the server

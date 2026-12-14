@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.10.2 — a reliable lobby release check
+
+- release: the lobby test now verifies that `/invite` adds a visible invite
+  entry instead of counting terminal repaints; the previous check could
+  fail even when the command worked
+- client: this release includes the v1.10.1 subtitle fixes, including
+  automatic attachment and retries for videos that are slow to open
+
 ## v1.10.1 — a film that keeps its subtitles
 
 - client (sync): a film that takes longer to open still gets its
