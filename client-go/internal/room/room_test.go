@@ -3,11 +3,15 @@
 package room_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,44 +20,88 @@ import (
 	"watchparty/client-go/internal/room"
 )
 
-func freePort(t *testing.T) (int, *exec.Cmd) {
+var listenPortRE = regexp.MustCompile(`http://[^:\s]+:(\d+)`)
+
+func freePort(t *testing.T) int {
 	t.Helper()
-	port := 19500 + os.Getpid()%100
-	dir, _ := os.MkdirTemp("", "wp-m1rev-")
+	dir := t.TempDir()
+	videosDir := filepath.Join(dir, "videos")
+	if err := os.MkdirAll(videosDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"sample.mkv", "with space.mp4", "film 2.mov"} {
-		f, _ := os.Create(dir + "/" + name)
+		f, err := os.Create(filepath.Join(videosDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
 		f.Close()
 	}
-	root, _ := os.Getwd()
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 4; i++ {
-		if _, err := os.Stat(root + "/server.js"); err == nil {
+		if _, err := os.Stat(filepath.Join(root, "server.js")); err == nil {
 			break
 		}
-		root = root + "/.."
+		root = filepath.Dir(root)
 	}
-	srv := exec.Command("node", root+"/server.js")
-	srv.Env = append(os.Environ(), "PORT="+itoa(port), "VIDEOS_DIR="+dir)
-	srv.Stdout = nil
+	srv := exec.Command("node", filepath.Join(root, "server.js"))
+	srv.Env = append(os.Environ(),
+		"PORT=0",
+		"VIDEOS_DIR="+videosDir,
+		"STATE_FILE="+filepath.Join(dir, "state.json"),
+	)
+	stdout, err := srv.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv.Stderr = os.Stderr
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = srv.Process.Kill()
+		_ = srv.Wait()
+	})
+
+	portCh := make(chan int, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		sent := false
+		for sc.Scan() {
+			if sent {
+				continue // keep draining stdout so server.js never blocks on full pipe
+			}
+			if m := listenPortRE.FindStringSubmatch(sc.Text()); m != nil {
+				if p, err := strconv.Atoi(m[1]); err == nil && p > 0 {
+					portCh <- p
+					sent = true
+				}
+			}
+		}
+	}()
+
+	var port int
+	select {
+	case port = <-portCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not report listening port within 5s")
+	}
+
 	for i := 0; i < 100; i++ {
 		if r, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/files", port)); err == nil {
 			r.Body.Close()
-			return port, srv
+			return port
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("server did not come up")
-	return 0, srv
+	return 0
 }
 
-func itoa(n int) string { return fmt.Sprintf("%d", n) }
-
 func TestM1_StreamReceivesHello(t *testing.T) {
-	port, srv := freePort(t)
-	defer srv.Process.Kill()
+	port := freePort(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	c := room.New(base, "alice-1234")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -79,8 +127,7 @@ func TestM1_StreamReceivesHello(t *testing.T) {
 }
 
 func TestM1_FilesIncludesSpaces(t *testing.T) {
-	port, srv := freePort(t)
-	defer srv.Process.Kill()
+	port := freePort(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	c := room.New(base, "obs-1234")
 	files, err := c.Files()
@@ -100,8 +147,7 @@ func TestM1_FilesIncludesSpaces(t *testing.T) {
 }
 
 func TestM1_PostRoundTripAndOwnEchoFiltered(t *testing.T) {
-	port, srv := freePort(t)
-	defer srv.Process.Kill()
+	port := freePort(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	me := "alice-1234"
 	c := room.New(base, me)

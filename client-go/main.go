@@ -709,11 +709,20 @@ func saveLastServer(url, nick string) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
+	// On Windows, concurrent MoveFileExW(MOVEFILE_REPLACE_EXISTING) calls onto
+	// the same destination can fail transiently with ERROR_ACCESS_DENIED; retry
+	// briefly before giving up while keeping Unix atomic rename intact.
+	var renameErr error
+	for i := 0; i < 8; i++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		if i < 7 { // no sleep after the last attempt
+			time.Sleep(time.Duration(5*(i+1)) * time.Millisecond)
+		}
 	}
-	return nil
+	os.Remove(tmp)
+	return renameErr
 }
 
 // buildVersion reports the git commit this binary was built from
