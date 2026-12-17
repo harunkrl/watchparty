@@ -67,7 +67,7 @@ async function waitReady(base) {
 }
 
 async function post(base, obj) {
-  const res = await fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   assert.equal(res.status, 204, `the cmd post failed: ${res.status}`);
 }
 
@@ -318,7 +318,9 @@ await scenario('[S2] the known-field matrix: a wrong type drops, the right type 
   try {
     await waitReady(s.base);
     const w = rawSse(s.base, 'obs', 'Obs');
-    await waitUntil(() => w.events.length > 0, 3000, 'the observer hello');
+    const p1 = rawSse(s.base, 'probe', 'Probe');
+    const p2 = rawSse(s.base, 'probe2', 'Probe2');
+    await waitUntil(() => w.events.length > 0 && p1.events.length > 0 && p2.events.length > 0, 3000, 'the observers hello');
     const chats = () => w.events.filter((e) => e.type === 'chat').length;
     for (const f of KNOWN_FIELDS) {
       const before = chats();
@@ -341,6 +343,8 @@ await scenario('[S2] the known-field matrix: a wrong type drops, the right type 
     await post(s.base, { type: 'position', from: 'm', t: 3, p: false, text: {} });
     await sleep(150);
     assert.equal(w.events.length, beforePos, 'a typed text on a position was relayed');
+    p2.close();
+    p1.close();
     w.close();
   } finally { await s.stop(); }
 });

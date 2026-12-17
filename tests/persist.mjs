@@ -31,7 +31,7 @@ const start = () =>
 let server = start();
 
 const post = async (obj) => {
-  const res = await fetch(`${BASE}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${BASE}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   assert.equal(res.status, 204);
 };
 

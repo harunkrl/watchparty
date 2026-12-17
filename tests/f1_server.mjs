@@ -65,7 +65,7 @@ async function waitDown(base) {
 }
 
 async function post(base, obj) {
-  const res = await fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   return res.status;
 }
 
@@ -367,6 +367,8 @@ await scenario('[C-prep] wanlink silenceEvents black-holes SSE without RST', asy
       }
     })().catch(() => {});
     await waitUntil(() => events.some((e) => e.type === 'hello'), 3000, 'hello through proxy');
+    const sender = rawSse(s.base, 'x');
+    await waitUntil(() => sender.events.some((e) => e.type === 'hello'), 3000, 'sender registered');
     proxy.silenceEvents(true);
     await post(s.base, { type: 'chat', from: 'x', nick: 'x', text: 'dropped 1' });
     await post(s.base, { type: 'chat', from: 'x', nick: 'x', text: 'dropped 2' });
@@ -376,6 +378,7 @@ await scenario('[C-prep] wanlink silenceEvents black-holes SSE without RST', asy
     // delivery resumes on the SAME connection: no RST, no reconnect happened
     await post(s.base, { type: 'chat', from: 'x', nick: 'x', text: 'after release' });
     await waitUntil(() => events.some((e) => e.type === 'chat' && e.text === 'after release'), 3000, 'delivery after release');
+    sender.close();
     reader.cancel().catch(() => {});
   } finally {
     proxy.close();

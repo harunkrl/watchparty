@@ -77,7 +77,7 @@ function sse(base, id, nick) {
 }
 
 const post = (base, obj) =>
-  fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
 
 function waitUntil(fn, ms = 3000, label = 'condition') {
   return new Promise((resolve, reject) => {

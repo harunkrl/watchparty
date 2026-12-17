@@ -18,6 +18,7 @@
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,7 +71,7 @@ async function waitReady(base) {
 }
 
 async function post(base, obj) {
-  const res = await fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   assert.equal(res.status, 204, `the cmd post failed: ${res.status}`);
 }
 
@@ -85,11 +86,23 @@ async function scenario(name, fn) {
   }
 }
 
+async function registerSse(base, id) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(`${base}/events?id=${encodeURIComponent(id)}&nick=${encodeURIComponent(id)}`, (res) => {
+      res.once('data', () => resolve({ close: () => { req.destroy(); res.destroy(); } }));
+      res.resume();
+    });
+    req.on('error', reject);
+  });
+}
+
 // (a) 100 valid chats -> the trace is bounded.
 await scenario('[F5] 100 valid chats do not write 100 trace lines', async () => {
   const s = startServer(['a.mkv']);
+  let u = null;
   try {
     await waitReady(s.base);
+    u = await registerSse(s.base, 'u');
     for (let i = 0; i < 100; i++) await post(s.base, { type: 'chat', from: 'u', text: `hi ${i}` });
     await sleep(1300); // the collapse window closes: the count is reported
     const traces = s.lines('cmd: chat');
@@ -101,7 +114,10 @@ await scenario('[F5] 100 valid chats do not write 100 trace lines', async () => 
     const summary = traces.find((l) => /suppressed/.test(l));
     assert.ok(summary, `the suppressed burst was silent: ${JSON.stringify(traces)}`);
     assert.ok(/suppressed/.test(summary) && !/suppressed in 1s: 0/.test(summary), `the summary counted nothing: ${summary}`);
-  } finally { await s.stop(); }
+  } finally {
+    u?.close();
+    await s.stop();
+  }
 });
 
 // (b) 100 typed-garbage cmds -> the drop log stays rate-limited (F10's
@@ -126,8 +142,10 @@ await scenario('[F5] 100 typed-garbage cmds keep the drop log rate-limited', asy
 // (c) a quiet room -> the first occurrence of each type still traces.
 await scenario('[F5] a quiet room traces the first occurrence of each type', async () => {
   const s = startServer(['a.mkv']);
+  let u = null;
   try {
     await waitReady(s.base);
+    u = await registerSse(s.base, 'u');
     await post(s.base, { type: 'load', from: 'm', name: 'a.mkv' });
     await post(s.base, { type: 'chat', from: 'u', text: 'hello' });
     await post(s.base, { type: 'pause', from: 'm' });
@@ -139,7 +157,10 @@ await scenario('[F5] a quiet room traces the first occurrence of each type', asy
         `the first ${type} was not traced (the rate limit over-blocked): ${JSON.stringify(s.lines('cmd: '))}`
       );
     }
-  } finally { await s.stop(); }
+  } finally {
+    u?.close();
+    await s.stop();
+  }
 });
 
 const failed = results.filter(([r]) => r === 'FAIL');

@@ -75,7 +75,7 @@ async function boot(s) {
 }
 
 async function post(obj) {
-  const res = await fetch(`${BASE}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${BASE}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   assert.equal(res.status, 204);
 }
 
@@ -116,7 +116,12 @@ await pin('B1 a client that stops reading is dropped', async () => {
     await new Promise((r) => stuck.on('connect', r));
     stuck.write('GET /events?id=stuck&nick=Stuck HTTP/1.1\r\nHost: x\r\n\r\n');
     stuck.on('error', () => {});
-    await waitUntil(async () => (await (await fetch(`${BASE}/health`)).json()).listeners >= 1, 5000, 'the stuck client joined');
+    const floodSse = net.connect(PORT, '127.0.0.1');
+    await new Promise((r) => floodSse.on('connect', r));
+    floodSse.write('GET /events?id=flood&nick=x HTTP/1.1\r\nHost: x\r\n\r\n');
+    floodSse.on('data', () => {}); // drain so floodSse itself never stalls
+    floodSse.on('error', () => {});
+    await waitUntil(async () => (await (await fetch(`${BASE}/health`)).json()).listeners >= 2, 5000, 'the stuck client joined');
     // flood the room over ONE keep-alive socket (the kernel buffers hold a
     // few MB, so the server-side buffer only grows past the threshold
     // after several MB): every event is broadcast to the stuck client
@@ -124,12 +129,14 @@ await pin('B1 a client that stops reading is dropped', async () => {
     await new Promise((r) => flood.on('connect', r));
     flood.on('data', () => {}); // drain the responses, the SSE socket stays stuck
     const body = JSON.stringify({ type: 'chat', nick: 'x', text: 'y'.repeat(450), from: 'flood' });
-    const head = `POST /cmd HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n`;
+    const head = `POST /cmd HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`;
     // the backpressure of the flood socket itself is irrelevant here: the
     // point is the VOLUME the server tries to hand to the stuck client
     for (let i = 0; i < 60000; i++) flood.write(head + body);
     await waitUntil(() => s.out().includes('stopped reading'), 20000, 'the stuck client was dropped');
     flood.destroy();
+    floodSse.destroy();
+    await waitUntil(async () => (await (await fetch(`${BASE}/health`)).json()).listeners === 0, 5000, 'listeners drained');
     const health = await (await fetch(`${BASE}/health`)).json();
     assert.equal(health.listeners, 0, `the dropped client is still counted: ${health.listeners}`);
     // the server survived and still serves

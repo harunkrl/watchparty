@@ -58,7 +58,7 @@ async function waitReady(base) {
 }
 
 async function post(base, obj) {
-  const res = await fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   return res.status;
 }
 
@@ -197,6 +197,7 @@ await scenario('pin: destroy-during-broadcast does not crash the server', async 
     await waitReady(s.base);
     const a = rawSse(s.base, 'victim');
     const b = rawSse(s.base, 'survivor');
+    const sender = rawSse(s.base, 'b');
     await sleep(250);
     a.hardKill();
     for (let i = 0; i < 50; i++) {
@@ -206,6 +207,7 @@ await scenario('pin: destroy-during-broadcast does not crash the server', async 
     const r = await fetch(`${s.base}/health`, { signal: AbortSignal.timeout(1000) });
     assert.equal(r.status, 200, `server died after RST-during-broadcast; stderr: ${s.stderr()}`);
     assert.ok(b.events.some((e) => e.type === 'chat'), 'survivor stopped receiving');
+    sender.close();
     b.close();
   } finally {
     await s.stop();

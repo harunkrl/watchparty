@@ -53,7 +53,7 @@ function sse(id, nick) {
 }
 
 async function post(obj) {
-  const res = await fetch(`${BASE}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${BASE}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   assert.equal(res.status, 204);
 }
 
@@ -203,10 +203,13 @@ try {
   // nicks and chat text are sanitized at the server (control chars, length)
   const evilSse = sse('evil', 'a\x1b[2Jb\nc\x07'.repeat(40));
   await waitUntil(() => a.events.some((e) => e.type === 'join' && e.nick === 'a[2Jbc'.repeat(40).slice(0, 32)));
-  await post({ type: 'chat', from: 'evil', nick: 'x\x1b[2Jy', text: 't\nu\x1b]0;evil' });
+  const evilChat = sse('evil-chat', 'x\x1b[2Jy');
+  await waitUntil(() => a.events.some((e) => e.type === 'join' && e.nick === 'x[2Jy'));
+  await post({ type: 'chat', from: 'evil-chat', nick: 'x\x1b[2Jy', text: 't\nu\x1b]0;evil' });
   await waitUntil(() => a.events.some((e) => e.type === 'chat' && e.nick === 'x[2Jy'));
   const gotChat = a.events.find((e) => e.type === 'chat' && e.nick === 'x[2Jy');
   assert.equal(gotChat.text, 'tu]0;evil');
+  evilChat.close();
   evilSse.close();
 
   // R9: chat history replays once to a NEW connection id (a late joiner

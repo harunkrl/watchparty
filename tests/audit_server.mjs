@@ -77,7 +77,7 @@ function sse(base, id, nick) {
 }
 
 const post = (base, obj) =>
-  fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
 
 function waitUntil(fn, ms = 3000, label = 'condition') {
   return new Promise((resolve, reject) => {
@@ -264,7 +264,7 @@ test('HTTP hardening edges hold', async () => {
     // cmd body cap and malformed JSON
     assert.equal((await post(s.base, { type: 'chat', from: 'x', nick: 'x', text: 'y'.repeat(9000) })).status, 413);
     assert.equal(
-      (await fetch(`${s.base}/cmd`, { method: 'POST', body: 'not json' })).status,
+      (await fetch(`${s.base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'not json' })).status,
       400
     );
     assert.equal((await fetch(`${s.base}/cmd`)).status, 404);

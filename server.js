@@ -9,15 +9,25 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-// B1-3: PORT=0 is a real request ("pick an ephemeral port"), not a falsy
-// value: Number(env)||8090 turned it into 8090. A garbage PORT still
-// falls back to the default (a NaN port would crash the listen).
-const PORT = (() => {
-  const raw = process.env.PORT;
-  if (raw === undefined || raw === '') return 8090;
+// Centralized numeric env-var parsing: trims whitespace (Number(" ") === 0)
+// and enforces explicit bounds so malformed/negative knobs fall back cleanly.
+function parseIntEnv(name, fallback, { min = 0, max = Infinity } = {}) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (!raw) return fallback;
   const n = Number(raw);
-  return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : 8090;
-})();
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
+function parseNumEnv(name, fallback, { min = 0, max = Infinity } = {}) {
+  const raw = String(process.env[name] ?? '').trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+}
+
+// B1-3: PORT=0 is a real request ("pick an ephemeral port"), not a falsy
+// value: Number(env)||8090 turned it into 8090. A garbage or whitespace PORT
+// falls back to the default (a NaN port would crash the listen).
+const PORT = parseIntEnv('PORT', 8090, { min: 0, max: 65535 });
 const VIDEOS = path.resolve(process.env.VIDEOS_DIR || path.join(__dirname, 'videos'));
 // resolved lazily on first /v or /sub request: the videos dir may not exist at boot
 let realBase;
@@ -133,7 +143,7 @@ function saveState() {
   // write per event leaked event-loop latency that destabilized the
   // clients' seek-echo gates (soak bisect, .pi-state/test-ci-audit-raw.md)
   stateDirty = true;
-  if (persistFailed) return; // the retry timer owns the next attempt (no log spam)
+  if (exiting || persistFailed) return; // shutdown or retry timer owns the next attempt
   if (!stateTimer) stateTimer = setTimeout(flushState, 2000);
 }
 // B3: ONE in-flight flush chain. Two writers on the same .tmp path would
@@ -142,15 +152,18 @@ function saveState() {
 // instead of racing it.
 let stateFlush = Promise.resolve();
 
-function flushState() {
-  stateTimer = null;
-  if (!stateDirty) return;
-  stateDirty = false;
-  stateFlush = stateFlush.then(async () => {
-    const tmp = `${STATE_FILE}.tmp`;
-    await fs.promises.writeFile(tmp, stateSnapshot());
-    const h = await fs.promises.open(tmp, 'r');
-    try { await h.sync(); } finally { await h.close(); }
+async function writeDurableState(withBackup) {
+  const tmp = `${STATE_FILE}.tmp`;
+  // Open writable handle once and fsync it directly (portable across NFS,
+  // strict POSIX, and Windows where fsync on O_RDONLY can return EBADF/EINVAL).
+  const h = await fs.promises.open(tmp, 'w');
+  try {
+    await h.writeFile(stateSnapshot());
+    await h.sync();
+  } finally {
+    await h.close();
+  }
+  if (withBackup) {
     // B4: keep the previous good snapshot — a corrupted state.json must
     // not wipe the room (the restore falls back to it, loudly)
     try {
@@ -158,12 +171,21 @@ function flushState() {
     } catch (e) {
       if (e.code !== 'ENOENT') console.error(`watchparty: state backup failed (${e.message})`);
     }
-    await fs.promises.rename(tmp, STATE_FILE);
+  }
+  await fs.promises.rename(tmp, STATE_FILE);
+}
+
+function flushState() {
+  stateTimer = null;
+  if (exiting || !stateDirty) return;
+  stateDirty = false;
+  stateFlush = stateFlush.then(async () => {
+    await writeDurableState(true);
     persistFailed = false; // the disk is back: the normal path resumes
   }).catch((e) => {
     // F7: the snapshot we lost is still dirty -> the retry writes it
     stateDirty = true;
-    persistFail(e);
+    if (!exiting) persistFail(e);
   });
 }
 // F7: the exit must not wait for a stuck flush. A hung fsync (a stalled
@@ -176,12 +198,14 @@ function flushState() {
 // a clean exit.
 // EXIT_DRAIN_MS is a knob (like SSE_MAX_BUFFER): the pin drives it down so
 // the test does not depend on the wall clock of a loaded (shared) box.
-const EXIT_DRAIN_MS = Number(process.env.EXIT_DRAIN_MS) || 2000;
+const EXIT_DRAIN_MS = parseNumEnv('EXIT_DRAIN_MS', 2000, { min: 1 });
 const EXIT_WRITE_MS = 5000;
 let exiting = false;
 const persistAndExit = () => {
   if (exiting) return; // one exit path (a second signal must not race the first)
   exiting = true;
+  // Stop accepting new connections so incoming /cmd posts cannot re-arm saveState.
+  try { server.close(); } catch {}
   let phase = 'drain'; // drain -> write
   const onExitTimeout = () => {
     console.error(phase === 'drain'
@@ -190,8 +214,10 @@ const persistAndExit = () => {
     process.kill(process.pid, 'SIGKILL'); // process.exit() cannot complete here
   };
   let timer = setTimeout(onExitTimeout, EXIT_DRAIN_MS);
-  // a pending flush must not race the exit write on the same .tmp
+  // Neither a pending debounce flush nor a pending retry timer may race
+  // the exit write on the same .tmp file.
   if (stateTimer) { clearTimeout(stateTimer); stateTimer = null; }
+  if (persistRetryTimer) { clearTimeout(persistRetryTimer); persistRetryTimer = null; }
   // B3: the exit write JOINS the flush chain instead of racing it on the
   // same .tmp. The chain is one write+fsync+rename, so the join cannot
   // hold the exit for long.
@@ -205,11 +231,7 @@ const persistAndExit = () => {
         // — the same atomic+durable dance as flushState (a signal handler
         // must finish before exit; the write is ASYNC so a stuck fsync
         // cannot block the event loop and disable the hard kill above)
-        const tmp = `${STATE_FILE}.tmp`;
-        await fs.promises.writeFile(tmp, stateSnapshot());
-        const h = await fs.promises.open(tmp, 'r');
-        try { await h.sync(); } finally { await h.close(); }
-        await fs.promises.rename(tmp, STATE_FILE);
+        await writeDurableState(false);
       } catch (e) {
         // C1: this was the ONLY empty catch in the file: a lost room state
         // (the dir vanished, the disk is full) was swallowed silently.
@@ -219,12 +241,19 @@ const persistAndExit = () => {
     }
     process.exit(0);
   };
-  stateFlush.then(exitPath, exitPath);
+  stateFlush = stateFlush.then(exitPath, exitPath);
 };
 (function restoreState() {
+  const loadSnapshot = (file) => {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('state snapshot is not a JSON object');
+    }
+    return parsed;
+  };
   let saved;
   try {
-    saved = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    saved = loadSnapshot(STATE_FILE);
   } catch (e) {
     if (e.code === 'ENOENT') return; // no state yet: a fresh server
     // B4: the main file is broken — the backup holds the room's last good
@@ -232,7 +261,7 @@ const persistAndExit = () => {
     // exactly like an empty room.
     console.error(`watchparty: state restore failed (${e.message}) — trying the backup`);
     try {
-      saved = JSON.parse(fs.readFileSync(`${STATE_FILE}.bak`, 'utf8'));
+      saved = loadSnapshot(`${STATE_FILE}.bak`);
       console.error(`watchparty: restored the room state from ${STATE_FILE}.bak`);
     } catch (e2) {
       console.error(`watchparty: backup restore failed too (${e2.message})`);
@@ -242,11 +271,12 @@ const persistAndExit = () => {
   // m2-503: a null listing (transient unreadable dir, w1-1/I-3) must not
   // wipe the persisted room at boot — "cannot read" is not "empty". The
   // disk filter applies only when the dir was actually readable;
-  // advanceQueue already follows the same rule.
+  // advanceQueue already follows the same rule. Non-string entries are
+  // always rejected so a corrupted snapshot cannot poison hello.
   const files = list();
-  const onDisk = (n) => !files || files.includes(n);
+  const onDisk = (n) => typeof n === 'string' && n.length > 0 && (!files || files.includes(n));
   state.queue = Array.isArray(saved.queue) ? saved.queue.filter(onDisk) : [];
-  if (saved.now && onDisk(saved.now)) {
+  if (onDisk(saved.now)) {
     state.now = saved.now;
     // F10 S3 (B1-1 + M2-02): the paused flag restores INDEPENDENTLY of
     // the position (F9's handoff, across a restart): a room that was
@@ -268,7 +298,7 @@ const persistAndExit = () => {
 
 // B1: a client that stops reading must not make the server buffer every
 // room event in its socket — the only unbounded memory path here.
-const SSE_MAX_BUFFER = Number(process.env.SSE_MAX_BUFFER) || 4 * 1024 * 1024;
+const SSE_MAX_BUFFER = parseIntEnv('SSE_MAX_BUFFER', 4 * 1024 * 1024, { min: 1 });
 
 // sseWrite writes one SSE chunk. A client whose buffer grew past the
 // threshold is dropped: its window never drains, so the buffer would
@@ -292,7 +322,9 @@ function broadcast(ev, exceptId) {
 function clean(s, max) {
   // strip control chars (newlines, ANSI escapes) and cap length: the
   // server is the trust boundary for what every TUI prints
-  return String(s).replace(/[\x00-\x1f\x7f]/g, '').slice(0, max);
+  let str;
+  try { str = String(s); } catch { str = ''; }
+  return str.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max);
 }
 
 // R7: exactly one clock. The first client to post a position heartbeat
@@ -310,9 +342,7 @@ function clean(s, max) {
 // heartbeats; CLAIM_FRESH_MS shortens it for tests. An explicit value
 // passes through verbatim — including 0 ("always stale", A5-8); unset,
 // empty or non-numeric keeps the 45s default.
-const cfRaw = String(process.env.CLAIM_FRESH_MS ?? '').trim();
-const cfEnv = Number(cfRaw);
-const CLAIM_FRESH_MS = cfRaw && Number.isFinite(cfEnv) ? cfEnv : 45000;
+const CLAIM_FRESH_MS = parseNumEnv('CLAIM_FRESH_MS', 45000, { min: 0 });
 let clockOwner = null; // client id of the current master
 let claimAt = -Infinity; // mono() of the owner's last position post
 const impostorSeen = new Set();
@@ -322,6 +352,7 @@ const impostorSeen = new Set();
 // ended post can never demote a returning master.
 const claimStale = () => clockOwner !== null && mono() - claimAt > CLAIM_FRESH_MS;
 function isClockOwner(from) {
+  if (typeof from !== 'string' || !from) return false;
   if (from === clockOwner) { claimAt = mono(); return true; }
   if (claimStale()) {
     clockOwner = null; // stale claim (w1-3): released silently, no notice
@@ -413,8 +444,8 @@ function advanceQueue(byNick) {
 // to its own film and pause a room that moved on. NO clearing exception
 // (master-2 proved it re-opens the hole in two steps). Entries expire by
 // TTL, so the set stays bounded.
-const STALE_TTL_MS = Number(process.env.STALE_TTL_MS) || 60000;
-const STALE_MAX = Number(process.env.STALE_MAX) || 1024; // F7: the map's absolute cap
+const STALE_TTL_MS = parseNumEnv('STALE_TTL_MS', 60000, { min: 1 });
+const STALE_MAX = parseIntEnv('STALE_MAX', 1024, { min: 1 }); // F7: the map's absolute cap
 const staleClients = new Map(); // client id -> mono() of the last gate hit
 
 const isStale = (from) => {
@@ -467,11 +498,23 @@ const WIRE_TYPES = {
   inviteAlt: 'string', t: 'number', p: 'boolean', dur: 'number',
   file: 'string', from: 'string', pos: 'number', mechanical: 'boolean',
 };
-// wireTyped: the first known field with the wrong type, or null
+const WIRE_TYPES_LOWER = Object.fromEntries(
+  Object.entries(WIRE_TYPES).map(([k, v]) => [k.toLowerCase(), v])
+);
+const WIRE_CANONICAL = Object.fromEntries(
+  Object.keys(WIRE_TYPES).map((k) => [k.toLowerCase(), k])
+);
+// wireTyped: the first known field with non-canonical casing or the wrong
+// type, or null. Go's encoding/json matches field names case-insensitively
+// (last-wins), so a non-canonical key like "Type" or "P" must be rejected
+// outright — even if its JSON type matches.
 const wireTyped = (cmd) => {
-  for (const [field, want] of Object.entries(WIRE_TYPES)) {
-    const v = cmd[field];
-    if (v === undefined) continue; // absent: the field stays off the wire
+  if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) return 'type';
+  for (const [field, v] of Object.entries(cmd)) {
+    const lower = field.toLowerCase();
+    if (!Object.hasOwn(WIRE_TYPES_LOWER, lower) || v === undefined) continue; // unknown or absent: stays off/as-is on the wire
+    const want = WIRE_TYPES_LOWER[lower];
+    if (field !== WIRE_CANONICAL[lower]) return field;
     if (want === 'string' && typeof v !== 'string') return field;
     if (want === 'number' && (typeof v !== 'number' || !Number.isFinite(v))) return field;
     if (want === 'boolean' && typeof v !== 'boolean') return field;
@@ -494,17 +537,40 @@ const DROP_LOG_MS = 1000;
 // the repeats inside 1s collapse into ONE counted summary (the count
 // must surface: a silent swallow is the bug this fixes).
 const TRACE_LOG_MS = 1000;
+const TRACE_MAX = 64;
 const traceState = new Map(); // type -> { last, collapsed, timer }
+const traceOverflow = { last: -Infinity, collapsed: 0, timer: null };
 const traceCmd = (cmd) => {
-  const type = clean(String(cmd.type || ''), 24) || 'unknown';
+  const type = clean(cmd.type || '', 24) || 'unknown';
   const now = mono();
   let st = traceState.get(type);
-  if (!st) {
-    // the type strings are client-supplied: the map must not grow
-    // without bound (a hostile client could send a million types)
-    if (traceState.size > 64) traceState.clear();
-    st = { last: 0, collapsed: 0, timer: null };
+  let label = type;
+  if (st) {
+    // Refresh LRU position so active types are not evicted first.
+    traceState.delete(type);
     traceState.set(type, st);
+  } else {
+    // Evict only the oldest EXPIRED entry (never clear active rate limits
+    // or orphan active timers). If all 64 slots are still hot within the
+    // current 1s window, fold excess unknown types into traceOverflow.
+    if (traceState.size >= TRACE_MAX) {
+      let evicted = false;
+      for (const [k, entry] of traceState) {
+        if (!entry.timer && now - entry.last >= TRACE_LOG_MS) {
+          traceState.delete(k);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) {
+        st = traceOverflow;
+        label = 'other';
+      }
+    }
+    if (!st) {
+      st = { last: -Infinity, collapsed: 0, timer: null };
+      traceState.set(type, st);
+    }
   }
   if (now - st.last < TRACE_LOG_MS) {
     st.collapsed++;
@@ -512,7 +578,7 @@ const traceCmd = (cmd) => {
       st.timer = setTimeout(() => {
         st.timer = null;
         if (st.collapsed > 0) {
-          console.log(`cmd: ${type} (${st.collapsed} suppressed in 1s)`);
+          console.log(`cmd: ${label} (${st.collapsed} suppressed in 1s)`);
           st.collapsed = 0;
         }
         st.last = mono();
@@ -522,7 +588,23 @@ const traceCmd = (cmd) => {
     return;
   }
   st.last = now;
-  console.log(`cmd: ${type} from=${clean(String(cmd.from || ''), 32).slice(0, 8)}${cmd.type === 'seek' && cmd.t != null ? ` t=${Number(cmd.t).toFixed(1)}` : ''}${cmd.name ? ` name=${clean(cmd.name, 64)}` : ''}`);
+  const seekPart = cmd.type === 'seek' && typeof cmd.t === 'number' && Number.isFinite(cmd.t) ? ` t=${cmd.t.toFixed(1)}` : '';
+  const namePart = cmd.name ? ` name=${clean(cmd.name, 64)}` : '';
+  console.log(`cmd: ${label} from=${clean(cmd.from || '', 32).slice(0, 8)}${seekPart}${namePart}`);
+};
+
+// Declarative per-command gate matrix: makes registration, stale-client, and
+// wrong-file invariants inspectable in one place instead of per switch arm.
+const CMD_GATES = {
+  chat:     { registered: true },
+  seek:     { stale: true, wrongFile: true },
+  play:     { stale: true, wrongFile: true },
+  pause:    { stale: true, wrongFile: true },
+  position: { wrongFile: true },
+  load:     { stale: true },
+  enqueue:  { stale: true },
+  ended:    { stale: true, wrongFile: true },
+  skip:     { stale: true },
 };
 
 function handleCmd(cmd) {
@@ -549,14 +631,26 @@ function handleCmd(cmd) {
   if (badField) {
     if (mono() - lastDropLog > DROP_LOG_MS) {
       lastDropLog = mono();
+      const lower = badField.toLowerCase();
+      const reason = badField !== WIRE_CANONICAL[lower]
+        ? `is not canonical "${WIRE_CANONICAL[lower]}"`
+        : `is not ${WIRE_TYPES_LOWER[lower]}`;
       console.error(
-        `watchparty: dropped a ${clean(cmd.type || '', 24)} cmd — the field "${badField}" is not ${WIRE_TYPES[badField]}`
+        `watchparty: dropped a ${clean(cmd.type || '', 24)} cmd — the field "${clean(badField, 32)}" ${reason}`
       );
     }
-    return;
+    return 204;
+  }
+  if (typeof cmd.from !== 'string' || !cmd.from) return 204;
+  const gate = Object.hasOwn(CMD_GATES, cmd.type) ? CMD_GATES[cmd.type] : null;
+  if (gate) {
+    if (gate.registered && !nickById.has(cmd.from)) return 409;
+    if (gate.stale && isStale(cmd.from)) return 204;
+    if (gate.wrongFile && wrongFile(cmd)) return 204;
   }
   switch (cmd.type) {
     case 'chat':
+      cmd.nick = nickById.get(cmd.from);
       chatLog.push({ type: 'chat', nick: cmd.nick, text: cmd.text, from: cmd.from });
       if (chatLog.length > CHAT_HISTORY) chatLog.shift();
       broadcast(cmd, cmd.from);
@@ -566,12 +660,6 @@ function handleCmd(cmd) {
       // state.pos (and every late joiner's hello.pos) gets poisoned with
       // strings/objects
       if (typeof cmd.t !== 'number' || !Number.isFinite(cmd.t) || cmd.t < 0) break;
-      // F10 S1 (M2-03): seek is a steering type — it gets the gates the
-      // other steering types have: a stale client cannot steer the room,
-      // and a post that names another file is dropped (the wrong-file
-      // gate's shape + notice).
-      if (isStale(cmd.from)) break;
-      if (wrongFile(cmd)) break;
       // F10 S4 (B1-2): the relayed seek must also land in the room state —
       // a late joiner's hello carried the pre-seek position (pos/posAt
       // already exist in the persisted shape: no format change).
@@ -581,20 +669,27 @@ function handleCmd(cmd) {
       saveState();
       break;
     case 'play':
-    case 'pause':
-      if (isStale(cmd.from)) break; // B2: a stale client cannot steer the room
-      state.paused = cmd.type === 'pause';
+    case 'pause': {
+      const wantPaused = cmd.type === 'pause';
+      if (wantPaused && !state.paused) {
+        // Snapshot elapsed playing time before pausing so a later play does
+        // not add the paused interval onto hello.pos.
+        const now = mono();
+        if (state.pos != null && clockOwner !== null && !claimStale()) {
+          state.pos += Math.max(0, (now - state.posAt) / 1000);
+        }
+        state.posAt = now;
+      } else if (!wantPaused && state.paused) {
+        // Resume clock from now instead of counting time spent paused.
+        state.posAt = mono();
+      }
+      state.paused = wantPaused;
       broadcast(cmd, cmd.from);
       saveState();
       break;
+    }
     case 'position':
       if (typeof cmd.t !== 'number' || !Number.isFinite(cmd.t) || cmd.t < 0) break; // same trust boundary as seek
-      // F3/B2: a post that names another file comes from a client still
-      // driving the previous film — drop the post ENTIRELY (no state.pos
-      // overwrite, no claim refresh) and tell the human (rate-limited).
-      // No `file` = old client = exactly the file-agnostic behavior; an
-      // idle room has no file to protect, so the gate stays off there.
-      if (wrongFile(cmd)) break;
       if (!isClockOwner(cmd.from)) break;
       state.pos = cmd.t;
       state.paused = !!cmd.p;
@@ -606,7 +701,6 @@ function handleCmd(cmd) {
       saveState();
       break;
     case 'load':
-      if (isStale(cmd.from)) break; // B2: a stale client cannot steer the room
       if (!(list() || []).includes(cmd.name)) break; // null listing (w1-1): cannot verify, no-op
       state.now = cmd.name;
       state.pos = null; // old file's position is meaningless now
@@ -643,6 +737,7 @@ function handleCmd(cmd) {
       advanceQueue(nickById.get(cmd.from));
       break;
   }
+  return 204;
 }
 
 // Serve the original file byte-for-byte. Only container-level HTTP Range
@@ -650,13 +745,18 @@ function handleCmd(cmd) {
 function serveFile(req, res, file, ctype) {
   // the file can vanish between realpath and stat (TOCTOU); an unguarded
   // throw here would take the whole server down
-  let size;
+  let st;
   try {
-    size = fs.statSync(file).size;
+    st = fs.statSync(file);
   } catch {
     res.writeHead(404);
     return res.end();
   }
+  if (!st.isFile()) {
+    res.writeHead(404);
+    return res.end();
+  }
+  const size = st.size;
   const headers = { 'content-type': ctype, 'accept-ranges': 'bytes', 'content-length': size };
   if (size === 0) { // 0-byte file: createReadStream would throw on end=-1
     res.writeHead(200, headers);
@@ -667,8 +767,12 @@ function serveFile(req, res, file, ctype) {
   let status = 200;
   const range = req.headers.range;
   if (range && !range.includes(',')) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
     if (m) {
+      if (!m[1] && !m[2]) {
+        res.writeHead(416, { 'content-range': `bytes */${size}` });
+        return res.end();
+      }
       status = 206;
       if (m[1]) start = parseInt(m[1], 10);
       else if (m[2]) start = Math.max(0, size - parseInt(m[2], 10)); // suffix range
@@ -690,20 +794,73 @@ function serveFile(req, res, file, ctype) {
   const stream = fs.createReadStream(file, { start, end });
   stream.on('error', (e) => {
     // a dead read (EIO/EPERM) would otherwise hang the response mid-body
-    console.error(`stream error ${file}: ${e.message}`);
-    res.destroy();
+    console.error(`stream error ${clean(path.basename(file), 64)}: ${e.message}`);
+    if (!res.destroyed) res.destroy();
   });
   // R-out2: mid-body client hangups land in the log — seek aborts are
   // normal and rare, but a burst without seeks is the outlier signature
   // seen once in live WAN runs (both streams ended early, no error)
   res.on('close', () => {
-    if (!res.writableEnded) console.log(`aborted ${path.basename(file)} bytes ${start}-${end}`);
+    if (!stream.destroyed) stream.destroy();
+    if (!res.writableEnded) console.log(`aborted ${clean(path.basename(file), 64)} bytes ${start}-${end}`);
   });
   stream.pipe(res);
 }
 
+// DNS rebinding guard: reject requests carrying an unexpected public Host
+// header. Allows IPv4/IPv6 literals, localhost, single-label LAN hostnames,
+// *.local, *.ts.net, INVITE_HOST, and comma-separated ALLOWED_HOSTS.
+const EXTRA_HOSTS = new Set(
+  [process.env.INVITE_HOST, ...(process.env.ALLOWED_HOSTS || '').split(',')]
+    .map((s) => String(s || '').trim().toLowerCase())
+    .filter(Boolean)
+);
+const HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+function allowedHost(raw) {
+  if (raw === undefined) return true;
+  const s = String(raw).trim();
+  if (!s) return false;
+  if (s.startsWith('[')) {
+    const m = /^\[([0-9a-fA-F:]+)\](?::(\d{1,5}))?$/.exec(s);
+    if (!m || !m[1].includes(':')) return false;
+    return !m[2] || Number(m[2]) <= 65535;
+  }
+  const parts = s.split(':');
+  if (parts.length > 2) return false;
+  if (parts.length === 2 && (!/^\d{1,5}$/.test(parts[1]) || Number(parts[1]) > 65535)) return false;
+  const host = parts[0].toLowerCase();
+  if (!host) return false;
+  if (host === 'localhost' || EXTRA_HOSTS.has(host)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return host.split('.').every((o) => Number(o) <= 255);
+  }
+  if (!host.includes('.')) return HOST_LABEL_RE.test(host);
+  if (host.endsWith('.local') || host.endsWith('.ts.net')) {
+    const labels = host.split('.');
+    return labels.length >= 2 && labels.every((l) => HOST_LABEL_RE.test(l));
+  }
+  return false;
+}
+
+const rejectedHosts = new Set();
 const server = http.createServer((req, res) => {
-  const u = new URL(req.url, 'http://localhost');
+  let u;
+  try {
+    u = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400);
+    return res.end();
+  }
+  if (!allowedHost(req.headers.host)) {
+    const badHost = clean(req.headers.host ?? '', 64);
+    if (!rejectedHosts.has(badHost)) {
+      if (rejectedHosts.size >= 64) rejectedHosts.clear();
+      rejectedHosts.add(badHost);
+      console.error(`watchparty: rejected Host "${badHost}" — add it to ALLOWED_HOSTS if legitimate`);
+    }
+    res.writeHead(403);
+    return res.end();
+  }
 
   if (req.method === 'GET' && u.pathname === '/files') {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -736,17 +893,21 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && u.pathname === '/events') {
+    const id = u.searchParams.get('id') || '';
+    if (id.length > 128) {
+      res.writeHead(400);
+      return res.end();
+    }
     res.writeHead(200, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
     });
-    const id = u.searchParams.get('id') || '';
     const nick = clean(u.searchParams.get('nick') || id, 32);
     // B5: a half-open connection would keep its nick in the roster for
     // the life of the process: TCP keepalive lets the OS notice the dead
     // peer, the socket errors and the close handler cleans the roster.
-    res.socket.setKeepAlive?.(true, 30000);
+    res.socket?.setKeepAlive?.(true, 30000);
     listeners.set(res, id);
     nickById.set(id, nick);
     // roster rides hello: late joiners must see everyone already in the
@@ -811,19 +972,45 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && u.pathname === '/cmd') {
-    let body = '';
+    if (req.headers.origin !== undefined) {
+      res.writeHead(403);
+      return res.end();
+    }
+    const ct = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+    if (ct !== 'application/json') {
+      res.writeHead(415);
+      return res.end();
+    }
+    const MAX_CMD_BYTES = 8192;
+    const chunks = [];
+    let bytes = 0;
+    let tooBig = false;
     req.on('data', (c) => {
-      if (body.length + c.length > 8192) { // never buffer unbounded input
+      if (tooBig) return;
+      bytes += c.length;
+      if (bytes > MAX_CMD_BYTES) { // never buffer unbounded input
+        tooBig = true;
         res.writeHead(413);
         res.end();
         req.destroy();
         return;
       }
-      body += c;
+      chunks.push(c);
     });
     req.on('end', () => {
+      if (tooBig) return;
+      let cmd;
       try {
-        const cmd = JSON.parse(body);
+        cmd = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8'));
+      } catch {
+        res.writeHead(400);
+        return res.end();
+      }
+      if (!cmd || typeof cmd !== 'object' || Array.isArray(cmd)) {
+        res.writeHead(400);
+        return res.end();
+      }
+      try {
         // discrete cmd trace: who drove the room (position spam excluded).
         // This is the log that pins echo/duplicate bugs (R-out1b).
         // t is logged for seek only: C7 clients tag every cmd with t/p, and
@@ -833,10 +1020,11 @@ const server = http.createServer((req, res) => {
           // out of the server log
           traceCmd(cmd);
         }
-        handleCmd(cmd);
-        res.writeHead(204);
-      } catch {
-        res.writeHead(400);
+        const status = handleCmd(cmd) || 204;
+        res.writeHead(status);
+      } catch (e) {
+        console.error(`watchparty: internal /cmd error (${e && e.message ? e.message : e})`);
+        if (!res.headersSent) res.writeHead(500);
       }
       res.end();
     });
@@ -850,6 +1038,11 @@ const server = http.createServer((req, res) => {
       name = decodeURIComponent(m[2]);
     } catch {
       res.writeHead(400); // malformed percent-encoding must not kill the process
+      return res.end();
+    }
+    const re = m[1] === 'v' ? VIDEO_RE : SUB_RE;
+    if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0') || !re.test(name)) {
+      res.writeHead(404);
       return res.end();
     }
     let file;

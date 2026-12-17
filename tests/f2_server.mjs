@@ -59,7 +59,7 @@ async function waitReady(base) {
 }
 
 async function post(base, obj) {
-  const res = await fetch(`${base}/cmd`, { method: 'POST', body: JSON.stringify(obj) });
+  const res = await fetch(`${base}/cmd`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
   return res.status;
 }
 
