@@ -10,7 +10,12 @@ on:
       # release-pipeline edits used to run no CI at all until the next
       # tag tripped over them
       - .github/workflows/client-go-release.yml
+      - .github/workflows/mpv-bundle.sha256
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -82,6 +87,8 @@ jobs:
       - run: go vet ./...
       - shell: bash
         run: ../tests/ci_retry.sh go test ./...
+      - shell: bash
+        run: ../tests/ci_retry.sh go test -tags audit3 ./internal/...
 
       # F6/C3: the retry must not hide the flake — the failed run's logs
       # become an artifact, so the flake hunt finally has eyes
@@ -98,7 +105,7 @@ jobs:
           if-no-files-found: ignore
 
   build:
-    needs: [test, test-windows]
+    needs: [test, test-windows, node]
     runs-on: ubuntu-latest
     # F8 item 6: the build job had no timeout either (the release gate's
     # build job uses 10) — same scale.
@@ -159,6 +166,9 @@ jobs:
       # paused restore, the seek persist, the file-change pause reset,
       # PORT=0)
       - run: tests/ci_retry.sh node tests/f10_server.mjs
+      # P0/P1: server security, stability & protocol hardening pins
+      - run: tests/ci_retry.sh node tests/p0_server.mjs
+      - run: tests/ci_retry.sh node tests/p1_server.mjs
       # F11: the contract pins (the wire types vs room.Event, the cmd
       # trace's rate limit, the CI budget's apt timeout) — all static or
       # server-only, no mpv needed
@@ -171,7 +181,6 @@ jobs:
           tests/ci_retry.sh node tests/audit2_server.mjs
           tests/ci_retry.sh node tests/audit3_server.mjs
           tests/ci_retry.sh node tests/f1_server.mjs
-          tests/ci_retry.sh node tests/f2_server.mjs
       - uses: actions/setup-go@v5
         with:
           go-version-file: client-go/go.mod
@@ -182,6 +191,9 @@ jobs:
       - run: go build -o watchparty .
         working-directory: client-go
       - run: |
+          # f2_server includes a real-client SIGSTOP E2E pin that silently
+          # skips without mpv, ffmpeg, and the built watchparty binary
+          tests/ci_retry.sh node tests/f2_server.mjs
           tests/ci_retry.sh node tests/integration.mjs
           tests/ci_retry.sh node tests/pause_sync.mjs
           tests/ci_retry.sh node tests/stall_family.mjs

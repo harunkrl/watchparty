@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/client-go-release.yml
+      - .github/workflows/mpv-bundle.sha256
       - client-go/**
       - server.js
       - tests/**
@@ -40,6 +41,41 @@ jobs:
         working-directory: client-go
     steps:
       - uses: actions/checkout@v4
+      # P1: validate MPV_TAG <-> mpv-bundle.sha256 on PRs too (the release
+      # job is tag-gated, so a mismatched bump used to fail only at tag time)
+      - name: verify mpv-bundle pin matches MPV_TAG
+        working-directory: ${{ github.workspace }}
+        run: |
+          digest_file=.github/workflows/mpv-bundle.sha256
+          want=$(awk '!/^#/ && NF {print $1; exit}' "$digest_file")
+          wantname=$(awk '!/^#/ && NF {print $2; exit}' "$digest_file")
+          if [ -z "$want" ] || [ -z "$wantname" ]; then
+            echo "no vetted mpv digest in $digest_file" >&2
+            exit 1
+          fi
+          case "$want" in
+            *[!0-9a-fA-F]*)
+              echo "invalid sha256 digest in $digest_file: $want" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${#want}" -ne 64 ]; then
+            echo "sha256 digest must be 64 hex chars in $digest_file: $want" >&2
+            exit 1
+          fi
+          case "$wantname" in
+            mpv-x86_64-"$MPV_TAG"-*.7z) ;;
+            *)
+              echo "pinned mpv asset does not match MPV_TAG ($MPV_TAG): $wantname" >&2
+              exit 1
+              ;;
+          esac
+          case "$wantname" in
+            *[!A-Za-z0-9._-]*)
+              echo "pinned mpv asset name has invalid chars: $wantname" >&2
+              exit 1
+              ;;
+          esac
       - uses: actions/setup-go@v5
         with:
           go-version-file: client-go/go.mod
@@ -75,7 +111,7 @@ jobs:
           for s in smoke persist audit_server audit2_server audit3_server \
                    f2_server f1_server integration pause_sync \
                    stall_family master_restart soak f6_server f10_server \
-                   status_render room_pause lobby subs_e2e \
+                   p0_server p1_server status_render room_pause lobby subs_e2e \
                    wire_contract f5_trace ci_budget; do
             # this block runs from the repo ROOT (see working-directory
             # below) — NOT the ../tests path the client-go steps use
@@ -120,6 +156,8 @@ jobs:
       - run: go vet ./...
       - shell: bash
         run: ../tests/ci_retry.sh go test ./...
+      - shell: bash
+        run: ../tests/ci_retry.sh go test -tags audit3 ./internal/...
 
       # F6/C3: the retry must not hide the flake — the failed run's logs
       # become an artifact, so the flake hunt finally has eyes

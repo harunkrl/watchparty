@@ -11,35 +11,75 @@ export class Proxy {
     this.events = [];
     this.log = [];
     this.videoConns = [];
+    this.conns = new Set();
+    this.closed = false;
+    this.timer = null;
     this.bucket = { credit: 0, last: Date.now(), rr: 0 };
     if (this.cap > 0) this.tick();
     this.server = createServer((client) => this.handle(client));
   }
+  prune(entry) {
+    this.conns.delete(entry);
+    const vi = this.videoConns.indexOf(entry);
+    if (vi >= 0) this.videoConns.splice(vi, 1);
+    const ei = this.events.indexOf(entry);
+    if (ei >= 0) this.events.splice(ei, 1);
+  }
   tick() {
+    if (this.closed) return;
     const b = this.bucket;
     const now = Date.now();
     b.credit = Math.min(b.credit + ((now - b.last) / 1000) * this.cap, this.cap);
     b.last = now;
     let guard = 0;
-    while (b.credit > 0 && this.videoConns.length && guard++ < 2000) {
+    let emptyRun = 0;
+    while (b.credit >= 1 && this.videoConns.length && guard++ < 2000) {
       const c = this.videoConns[b.rr % this.videoConns.length];
-      if (!c.queue.length) { b.rr++; continue; }
-      const chunk = c.queue[0];
-      if (chunk.length <= b.credit) {
-        b.credit -= chunk.length; c.queue.shift(); c.queued -= chunk.length;
-        c.client.write(chunk);
-      } else b.rr++;
       b.rr++;
+      if (!c.queue.length) {
+        if (++emptyRun >= this.videoConns.length) break;
+        continue;
+      }
+      emptyRun = 0;
+      const chunk = c.queue[0];
+      const take = Math.min(chunk.length, Math.floor(b.credit));
+      if (take <= 0) break;
+      if (take === chunk.length) {
+        c.queue.shift();
+        c.queued -= take;
+        b.credit -= take;
+        if (!c.client.destroyed) c.client.write(chunk);
+      } else {
+        const slice = chunk.subarray(0, take);
+        c.queue[0] = chunk.subarray(take);
+        c.queued -= take;
+        b.credit -= take;
+        if (!c.client.destroyed) c.client.write(slice);
+      }
+      if (c.upClosed && !c.queue.length) {
+        try { c.client.end(); } catch {}
+        this.prune(c);
+      }
     }
-    for (const c of this.videoConns) {
-      if (c.queued < 256 * 1024 && c.up.isPaused()) c.up.resume();
+    for (const c of [...this.videoConns]) {
+      if (c.upClosed && !c.queue.length) {
+        try { c.client.end(); } catch {}
+        this.prune(c);
+        continue;
+      }
+      if (c.queued < 256 * 1024 && !c.up.destroyed && c.up.isPaused()) c.up.resume();
     }
-    setTimeout(() => this.tick(), 20);
+    if (!this.closed) {
+      this.timer = setTimeout(() => this.tick(), 20);
+      this.timer.unref?.();
+    }
   }
   handle(client) {
+    if (this.closed) { try { client.destroy(); } catch {} return; }
     const up = connect(this.upstreamPort, '127.0.0.1');
     let head = Buffer.alloc(0), classified = false, kind = 'other';
     const entry = { client, up, kind, queue: [], queued: 0 };
+    this.conns.add(entry);
     const pending = [];
     client.on('data', (d) => {
       if (!classified) {
@@ -68,9 +108,17 @@ export class Proxy {
     });
     const drop = () => { try { client.destroy(); } catch {} try { up.destroy(); } catch {} };
     client.on('error', drop); up.on('error', drop);
-    client.on('close', () => { up.destroy(); }); up.on('close', () => { client.destroy(); });
+    client.on('close', () => { up.destroy(); this.prune(entry); });
+    up.on('close', () => {
+      entry.upClosed = true;
+      if (!entry.queue.length) {
+        client.destroy();
+        this.prune(entry);
+      }
+    });
   }
   deliver(entry, data) {
+    if (this.closed || entry.client.destroyed) return;
     // C-prep silence mode (see silenceEvents): black-hole server->client SSE
     // data instead of writing it
     if (this.eventsSilent && entry.kind === 'events') return;
@@ -79,8 +127,7 @@ export class Proxy {
     if (this.eventsDropped && (entry.kind === 'events' || entry.kind === 'cmd')) {
       try { entry.client.destroy(); } catch {}
       try { entry.up.destroy(); } catch {}
-      const i = this.events.indexOf(entry);
-      if (i >= 0) this.events.splice(i, 1);
+      this.prune(entry);
       return;
     }
     if (entry.kind !== 'video' || this.cap <= 0) { entry.client.write(data); return; }
@@ -90,7 +137,7 @@ export class Proxy {
   }
   killEvents() {
     const n = this.events.length;
-    for (const e of this.events) { try { e.client.destroy(); } catch {} try { e.up.destroy(); } catch {} }
+    for (const e of [...this.events]) { try { e.client.destroy(); } catch {} try { e.up.destroy(); } catch {} }
     this.events = [];
     return n;
   }
@@ -112,5 +159,19 @@ export class Proxy {
     if (on) this.killEvents(); // the live SSE links die now; deliver() drops the rest
   }
   listen() { return new Promise((res) => this.server.listen(this.port, '127.0.0.1', res)); }
-  close() { try { this.server.close(); } catch {} }
+  close() {
+    this.closed = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    for (const e of [...this.conns]) {
+      try { e.client.destroy(); } catch {}
+      try { e.up.destroy(); } catch {}
+    }
+    this.conns.clear();
+    this.videoConns = [];
+    this.events = [];
+    try { this.server.close(); } catch {}
+  }
 }
