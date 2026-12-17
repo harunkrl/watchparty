@@ -166,6 +166,8 @@ restart clears history).
 | `WATCHPARTY_MPV` | — | extra mpv flags for the client, e.g. `"--vo=null"` |
 | `STATE_FILE` | `state.json` next to `server.js` | where the room state persists across restarts |
 | `SSE_MAX_BUFFER` | `4194304` (4 MB) | per-client SSE write backlog cap — a slower client is cut off instead of growing server memory |
+| `INVITE_HOST` | — | extra hostname/IP admitted by the HTTP `Host` check (e.g. a reverse-proxy name); the invite address in `hello` is always auto-detected from the network interfaces |
+| `ALLOWED_HOSTS` | — | comma-separated extra hostnames accepted in the HTTP `Host` header (IPv4/IPv6, `localhost`, single-label LAN names, `*.local`, `*.ts.net`, and `INVITE_HOST` are allowed by default; other `Host` headers return `403` to block DNS rebinding) |
 
 `GET /health` answers `{"now":<file|null>,"queueLen":<n>,"paused":<bool>,
 "listeners":<n>}` — a cheap diagnostic probe (curl only, no SSE join
