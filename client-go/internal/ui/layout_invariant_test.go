@@ -40,7 +40,11 @@ func TestViewFitsTerminal(t *testing.T) {
 	// fit the frame themselves (A3-UI2/A3-UI3).
 	for _, h := range []int{20, 21, 24, 26, 27, 28, 29, 30, 36, 40, 44, 50} {
 		for _, w := range []int{60, 80, 99, 100, 110, 118, 130, 160} {
-			for _, tc := range []string{"connecting", "playing", "menu", "picker", "sysoff", "zen", "menu-playing", "lobby", "lobby-menu", "lobby-zen"} {
+			for _, tc := range []string{
+				"connecting", "playing", "menu", "picker", "sysoff", "zen", "menu-playing", "lobby", "lobby-menu", "lobby-zen",
+				"hide-now", "hide-watchers", "hide-queue", "hide-eq", "hide-chat",
+				"left-all-hidden", "right-all-hidden", "all-hidden", "all-hidden-menu", "panels-overlay",
+			} {
 				m := New("sen", nil, nil, true, nil)
 				mm, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 				m = mm.(Model)
@@ -50,7 +54,9 @@ func TestViewFitsTerminal(t *testing.T) {
 				}
 				pos := 12.0
 				switch tc {
-				case "playing", "menu-playing":
+				case "playing", "menu-playing",
+					"hide-now", "hide-watchers", "hide-queue", "hide-eq", "hide-chat",
+					"left-all-hidden", "right-all-hidden", "all-hidden", "all-hidden-menu", "panels-overlay":
 					send(sync.UiState{Pos: &pos, Drift: 0.2, Cache: 12, Volume: 85})
 					m.now, m.duration = "vid.mp4", 64
 					send(room.Event{Type: "join", Nick: "o"})
@@ -69,6 +75,37 @@ func TestViewFitsTerminal(t *testing.T) {
 					send(tea.KeyMsg{Type: tea.KeyCtrlG})
 				case "zen", "lobby-zen":
 					send(tea.KeyMsg{Type: tea.KeyCtrlZ})
+				case "hide-now":
+					m.nowOff = true
+					m = m.syncLayout()
+				case "hide-watchers":
+					m.watchOff = true
+					m = m.syncLayout()
+				case "hide-queue":
+					m.queueOff = true
+					m = m.syncLayout()
+				case "hide-eq":
+					m.eqOff = true
+					m = m.syncLayout()
+				case "hide-chat":
+					m.chatOff = true
+					m = m.syncLayout()
+				case "left-all-hidden":
+					m.watchOff, m.queueOff, m.sysOff = true, true, true
+					m = m.syncLayout()
+				case "right-all-hidden":
+					m.eqOff, m.chatOff = true, true
+					m = m.syncLayout()
+				case "all-hidden":
+					m.setAllPanelsOff(true)
+					m = m.syncLayout()
+				case "all-hidden-menu":
+					m.setAllPanelsOff(true)
+					m = m.syncLayout()
+					m.input.SetValue("/")
+					m = m.openMenu()
+				case "panels-overlay":
+					send(tea.KeyMsg{Type: tea.KeyF2})
 				}
 				m = m.stepEq()
 				v := m.View()

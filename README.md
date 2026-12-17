@@ -80,6 +80,8 @@ Everything you type goes to the room as chat. Commands start with `/`:
 | `/sub` | list the subtitle files that belong to the current video |
 | `/sub <name>` | attach that subtitle to the current video — no reload, only your screen |
 | `/subdelay <±sec>` | shift your subtitle timing (`+0.35` delays subs, `0` resets) — local only |
+| `/panel` | open the interactive panels toggle menu (aliases `/pane`, `/panels`, `/view`) |
+| `/panel <name>` | toggle a pane (`now`, `watchers`, `queue`, `system`, `eq`, `chat`), or `/panel show\|hide\|on\|off <name\|all>`, `/panel reset` (alias `all`) |
 | `/skip` | jump to the next file in the queue (same as the current file ending) |
 | `/quit` | exit |
 
@@ -105,8 +107,9 @@ on the left; chat and input on the right):
 | `alt+↑` / `alt+↓` | your own subtitle timing ±0.5 s — local, the room never hears it |
 | `alt+m` | mute your own player — local, the room never hears it |
 | `F1` | open or close the scrollable key sheet |
+| `F2` | open or close the panels toggle menu (`now`, `watchers`, `queue`, `system`, `eq`, `chat`): `↑/↓` or `j/k` move, `space`/`enter` toggle live, `r` reset all, `F2`/`esc` close — movie mode (`ctrl+z`) has no panes to toggle and refuses with a notice |
 | `ctrl+z` | movie mode: collapse to one status line + chat + input |
-| `ctrl+g` | hide/show the system pane (join/leave/sync chatter) |
+| `ctrl+g` | quick toggle for the `system` pane (join/leave/sync chatter) |
 | mouse wheel | scroll the chat or the open key sheet |
 | click on the bar | seek everyone there (stacked layout) |
 

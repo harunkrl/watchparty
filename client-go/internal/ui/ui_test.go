@@ -1513,10 +1513,10 @@ func TestStatRowShowsThePlayingChip(t *testing.T) {
 // --- H12: the menu ceiling -----------------------------------------------
 
 // H12: an empty input + Tab shows the WHOLE command menu — with a
-// ceiling of 16 rows the eight verbs fit without a "+N more".
+// ceiling of 16 rows all 12 verbs fit without a "+N more".
 func TestEmptyInputTabShowsEveryCommand(t *testing.T) {
 	m := New("t", nil, nil, false, nil)
-	m = upd(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = upd(t, m, tea.WindowSizeMsg{Width: 120, Height: 42})
 	m = upd(t, m, tea.KeyMsg{Type: tea.KeyTab})
 	if !m.compOpen {
 		t.Fatal("the empty input + Tab must open the command menu")

@@ -60,6 +60,7 @@ type mode int
 const (
 	modeInput mode = iota
 	modePick
+	modePanels
 )
 
 // pickAction is what the picker's enter key does: play the file or add
@@ -139,7 +140,7 @@ var nudgeRe = regexp.MustCompile(`^\[\d+\.\d+\]$`)
 
 // usageTUI is the slash-style command reference shown in the TUI; the
 // bare-verb syntax stays in cmd.Usage for the headless test harness.
-const usageTUI = "commands: /list · /pick · /play [file] · /queue [file] · /sub [sub] · /subdelay <±sec> · /skip · /invite · /chat <msg> · /quit · /help — plain text is chat · enter on empty input resumes the last-watched lobby · tab completes · ctrl+space play/pause · ctrl+←/→ ±5s · ctrl+shift+←/→ ±30s · alt+p play/pause · alt+←/→ ±5s · ctrl+↑/↓ volume · alt+↑/↓ sub-delay ±0.5s · alt+m mute · ctrl+p files · F1 keys · ctrl+z movie mode · ctrl+g system pane"
+const usageTUI = "commands: /list · /pick · /play [file] · /queue [file] · /sub [sub] · /subdelay <±sec> · /skip · /invite · /panel [pane] · /chat <msg> · /quit · /help — plain text is chat · enter on empty input resumes the last-watched lobby · tab completes · ctrl+space play/pause · ctrl+←/→ ±5s · ctrl+shift+←/→ ±30s · alt+p play/pause · alt+←/→ ±5s · ctrl+↑/↓ volume · alt+↑/↓ sub-delay ±0.5s · alt+m mute · ctrl+p files · F1 keys · F2 panels · ctrl+z movie mode · ctrl+g system pane"
 
 func nickStyle(nick string) lipgloss.Style {
 	h := 0
@@ -181,11 +182,17 @@ type Model struct {
 	pickItems     []string
 	pickCursor    int
 	pickAct       pickAction      // what enter does in the picker: play or enqueue
+	panelCursor   int             // cursor row inside the F2 / /panel overlay
 	hist          []string        // input history, newest last
 	histIdx       int             // -1 = live editing
 	draft         string          // saved while browsing history
 	zen           bool            // movie-night mode: one status line + input only
-	sysOff        bool            // ctrl+g: system pane hidden
+	nowOff        bool            // /panel now: Now Playing band/header+bar hidden
+	watchOff      bool            // /panel watchers: Watchers panel hidden
+	queueOff      bool            // /panel queue: Queue panel / footer hidden
+	sysOff        bool            // ctrl+g / /panel system: system pane hidden
+	eqOff         bool            // /panel eq: equalizer panel hidden
+	chatOff       bool            // /panel chat: chat history pane hidden
 	helpOpen      bool            // F1: the keys pane is up (UI-1) — it owns navigation and confirmation until F1/esc closes it
 	helpVp        viewport.Model  // the keys pane's own viewport: its scroll state is neither the chat's nor the picker's
 	helpW         int             // the width helpVp's rows were folded for (re-folded only when it changes)
@@ -242,7 +249,7 @@ func (m Model) Init() tea.Cmd {
 
 // eqLive reports whether the decorative equalizer is visible and animating.
 func (m Model) eqLive() bool {
-	return !m.zen && m.dashOn() && m.vibeH() > 0 &&
+	return !m.zen && !m.eqOff && m.dashOn() && m.vibeH() > 0 &&
 		m.st != nil && m.st.Pos != nil && !m.roomPaused()
 }
 
@@ -470,6 +477,9 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 		if m.mode == modePick {
 			return m.pickKeys(msg)
+		}
+		if m.mode == modePanels {
+			return m.panelKeys(msg)
 		}
 		return m.inputKeys(msg)
 	default:
@@ -749,6 +759,8 @@ func (m Model) inputKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m.syncLayout(), nil
 	case "f1": // the keys pane (UI-1): it owns navigation while it is up
 		return m.openHelp()
+	case "f2": // interactive Panels toggle overlay
+		return m.openPanels()
 	case "esc":
 		m.input.SetValue("")
 		m.vp.GotoBottom()
@@ -811,6 +823,8 @@ func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "f1":
 		return m.openHelp()
+	case "f2":
+		return m.openPanels()
 	case "ctrl+c": // the picker owns the keys, but ctrl+c must always quit
 		return m, tea.Quit
 	case "up", "k":
@@ -870,6 +884,13 @@ func (m Model) helpKeys(msg tea.KeyMsg) (Model, tea.Cmd, bool) {
 			return m, c, true
 		}
 		return m.syncLayout(), nil, true
+	case "f2": // the panels overlay must be visible before it accepts anything
+		m.helpOpen = false
+		if m.mode != modePanels {
+			m, c := m.openPanels()
+			return m, c, true
+		}
+		return m.syncLayout(), nil, true
 	case "up":
 		m.helpVp.ScrollUp(1)
 		return m, nil, true
@@ -891,7 +912,7 @@ func (m Model) helpKeys(msg tea.KeyMsg) (Model, tea.Cmd, bool) {
 	case "enter", "tab": // sending and completion wait until the pane closes
 		return m, nil, true
 	}
-	return m, nil, m.mode == modePick // a covered picker owns no key at all
+	return m, nil, m.mode == modePick || m.mode == modePanels // a covered overlay owns no key at all
 }
 
 // syncHelp keeps the keys pane's viewport current, from the layout the
@@ -918,8 +939,8 @@ func (m Model) helpHint() string {
 }
 
 // verbs is the tab-completion candidate set (the TUI dispatches these;
-// sub/subdelay are TUI-local and never reach the headless verb parser).
-var verbs = []string{"pick", "play", "queue", "sub", "subdelay", "skip", "invite", "chat", "list", "help", "quit"}
+// sub/subdelay/panel are TUI-local and never reach the headless verb parser).
+var verbs = []string{"pick", "play", "queue", "sub", "subdelay", "skip", "invite", "panel", "chat", "list", "help", "quit"}
 
 // verbDescs feeds the Tab menu.
 var verbDescs = map[string]string{
@@ -930,6 +951,7 @@ var verbDescs = map[string]string{
 	"subdelay": "shift your subtitle timing",
 	"skip":     "jump to the next file",
 	"invite":   "show the room invite address",
+	"panel":    "show/hide TUI panes (F2)",
 	"chat":     "send a message",
 	"list":     "list videos on the server",
 	"help":     "show commands",
@@ -965,6 +987,14 @@ func (m Model) candidatesFor(v string) (items []compItem, isFile bool, verb, wor
 		for _, f := range m.files {
 			if strings.HasPrefix(f, word) {
 				items = append(items, compItem{text: f})
+			}
+		}
+		return items, true, verbPart, word
+	}
+	if verbPart == "panel" || verbPart == "pane" || verbPart == "panels" || verbPart == "view" {
+		for _, opt := range []string{"now", "watchers", "queue", "system", "eq", "chat", "show", "hide", "reset", "all"} {
+			if strings.HasPrefix(opt, strings.ToLower(word)) {
+				items = append(items, compItem{text: opt})
 			}
 		}
 		return items, true, verbPart, word
@@ -1028,7 +1058,7 @@ func (m Model) complete() (Model, tea.Cmd) {
 // inside the now-playing band (row 5). The click's column maps
 // linearly to time.
 func (m Model) barClick(msg tea.MouseMsg) tea.Cmd {
-	if msg.Button != tea.MouseButtonLeft || msg.Action != tea.MouseActionPress ||
+	if m.nowOff || msg.Button != tea.MouseButtonLeft || msg.Action != tea.MouseActionPress ||
 		m.duration <= 0 || m.st == nil || m.st.Pos == nil {
 		return nil
 	}
@@ -1036,7 +1066,7 @@ func (m Model) barClick(msg tea.MouseMsg) tea.Cmd {
 		return m.dashBarClick(msg)
 	}
 	_, _, showBar, _, _ := m.layout()
-	if !showBar || m.zen || m.mode == modePick {
+	if !showBar || m.zen || m.mode == modePick || m.mode == modePanels {
 		return nil
 	}
 	if msg.Y != frame.GetVerticalFrameSize()/2+2 { // top border (1) + two header rows = row 3
@@ -1059,7 +1089,7 @@ func (m Model) barClick(msg tea.MouseMsg) tea.Cmd {
 // room seek. The band spans the whole screen: its content starts after
 // the box border and padding, the bar itself after the elapsed label.
 func (m Model) dashBarClick(msg tea.MouseMsg) tea.Cmd {
-	if m.mode == modePick {
+	if m.nowOff || m.mode == modePick || m.mode == modePanels {
 		return nil
 	}
 	if msg.Y != 5 { // header, gap, band border, name, blank — then the bar
@@ -1192,6 +1222,8 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 			return m.requestSub(strings.TrimSpace(arg))
 		}
 		return m.setSubDelay(strings.TrimSpace(arg))
+	case "panel", "pane", "panels", "view": // TUI-local pane visibility
+		return m.runPanelCmd(strings.TrimSpace(arg))
 	}
 	c, err := cmd.Parse(body)
 	if err != nil {
@@ -1488,6 +1520,14 @@ func (m Model) syncViewport() Model {
 		} else if m.pickCursor >= m.vp.YOffset+m.vp.Height {
 			m.vp.SetYOffset(m.pickCursor - m.vp.Height + 1)
 		}
+	} else if m.mode == modePanels {
+		m.vp.SetContent(strings.Join(m.panelLines(), "\n"))
+		curRow := m.panelCursor + 2 // header + blank row above items
+		if curRow < m.vp.YOffset {
+			m.vp.SetYOffset(curRow)
+		} else if curRow >= m.vp.YOffset+m.vp.Height {
+			m.vp.SetYOffset(curRow - m.vp.Height + 1)
+		}
 	} else {
 		atBottom := m.vp.AtBottom()
 		content := ""
@@ -1508,6 +1548,32 @@ func (m Model) syncViewport() Model {
 	return m
 }
 
+// mainPaneShown reports whether the chat/overlay pane is visible: chat can
+// be hidden via /panel chat, while active overlays (F1 keys, file picker,
+// F2 panels) always surface so the user can never lock themselves out.
+func (m Model) mainPaneShown() bool {
+	return !m.chatOff || m.helpOpen || m.mode == modePick || m.mode == modePanels
+}
+
+// leftColShown reports whether any left-column dashboard panel is enabled.
+func (m Model) leftColShown() bool {
+	return !m.watchOff || !m.queueOff || !m.sysOff
+}
+
+// nowBandH returns the height of the top NOW PLAYING band in dashboard mode.
+func (m Model) nowBandH() int {
+	if m.nowOff {
+		return 0
+	}
+	return 7
+}
+
+// colBudget returns the vertical rows available to the left/right dashboard
+// columns below header, gap, optional NOW PLAYING band, and above hotbar.
+func (m Model) colBudget() int {
+	return max(3, m.height-3-m.nowBandH())
+}
+
 // layout derives the content geometry from the terminal size: inner width,
 // chat viewport height and which optional rows fit. Below ~20 rows the
 // optional rows degrade first (bar, system strip, footer); chat survives
@@ -1526,18 +1592,32 @@ func (m Model) layoutCore() (cw, vh int, showBar, showSys, showFooter bool) {
 	if m.zen { // movie-night mode: one header row + chat + lobby + input, nothing else
 		return cw, max(1, inner-2-m.lobbyCardH()), false, false, false
 	}
-	fixed := 3 + m.lobbyCardH() // two header lines + input + L1 lobby card
-	showBar = m.duration > 0 && m.st != nil && m.st.Pos != nil && inner-fixed >= 6
+	fixed := 2 + m.lobbyCardH() // header l1 + input + L1 lobby card
+	if !m.nowOff {
+		fixed++ // header l2 (now playing + clock)
+	}
+	minRoomBar := 6
+	minRoomSys := 6
+	minRoomFoot := 3
+	if !m.mainPaneShown() {
+		minRoomBar, minRoomSys, minRoomFoot = 2, 3, 1
+	}
+	showBar = !m.nowOff && m.duration > 0 && m.st != nil && m.st.Pos != nil && inner-fixed >= minRoomBar
 	if showBar {
 		fixed++
 	}
-	showSys = inner-fixed >= 6 && !m.sysOff // ctrl+g hides the system strip
+	showSys = !m.sysOff && inner-fixed >= minRoomSys // ctrl+g / /panel system hides the system strip
 	if showSys {
 		fixed += 3
 	}
-	showFooter = inner-fixed >= 3
+	// the footer row is also the sync gauge's only home (drift chip / "N
+	// listening" / "alone"): /panel queue blanks the preview half, never the row
+	showFooter = inner-fixed >= minRoomFoot
 	if showFooter {
 		fixed++
+	}
+	if !m.mainPaneShown() {
+		return cw, max(0, inner-fixed), showBar, showSys, showFooter
 	}
 	return cw, max(1, inner-fixed), showBar, showSys, showFooter
 }
@@ -1551,6 +1631,9 @@ func (m Model) layout() (cw, vh int, showBar, showSys, showFooter bool) {
 		return m.chatWidth(), m.chatBoxH(), false, false, false
 	}
 	cw, vh, showBar, showSys, showFooter = m.layoutCore()
+	if !m.zen && !m.mainPaneShown() {
+		return cw, 0, showBar, showSys, showFooter
+	}
 	return cw, max(1, vh-m.menuBudget()), showBar, showSys, showFooter
 }
 
@@ -1769,8 +1852,12 @@ func isTailnetIP(ip net.IP) bool {
 func (m Model) dashOn() bool { return m.width >= dashMin && m.height >= dashMinH }
 
 // dashGeom returns the two column widths (left: fixed-ish panels, right:
-// chat + input) with a single space between them.
+// chat + input) with a single space between them. When all left panels are
+// hidden, the left column collapses completely and right gets full width.
 func (m Model) dashGeom() (leftW, rightW int) {
+	if !m.leftColShown() {
+		return 0, m.width
+	}
 	leftW = min(40, m.width/3)
 	return leftW, m.width - leftW - 1
 }
@@ -1792,7 +1879,9 @@ func (m Model) chatWidth() int {
 func (m Model) sysWidth() int {
 	if !m.zen && m.dashOn() {
 		l, _ := m.dashGeom()
-		return l - 4
+		if l > 4 {
+			return l - 4
+		}
 	}
 	return m.contentWidth()
 }
@@ -2077,89 +2166,131 @@ func padLines(lines []string, n int) []string {
 // chatBase is the dashboard chat box height without the menu: the rows
 // the right column leaves to the conversation.
 func (m Model) chatBase() int {
+	if !m.mainPaneShown() {
+		return 0
+	}
 	// the L1 lobby card rides above the MESSAGE input in the dashboard:
 	// its rows come out of the chat viewport, the frame never overflows
-	return max(1, m.height-3-7-m.vibeH()-3-2-m.lobbyCardH())
+	return max(1, m.colBudget()-m.vibeH()-3-2-m.lobbyCardH())
 }
 
 // chatBoxH is the dashboard chat box height: the base minus the rows
 // the open menu borrows (menuBudget caps borrowing so chat never drops
 // below 4 rows because of the menu).
 func (m Model) chatBoxH() int {
+	if !m.mainPaneShown() {
+		return 0
+	}
 	return max(1, m.chatBase()-m.menuBudget())
 }
 
 func (m Model) dashView() string {
 	leftW, rightW := m.dashGeom()
-	avail := m.height - 3 // header + gap + hotbar
+	budget := m.colBudget() // column rows below header+gap+optional band and above hotbar
 	chatH := m.chatBoxH()
 	vp := m.vp
 	if m.helpOpen {
 		vp = m.helpVp
 	}
-	vp.Width, vp.Height = m.chatWidth(), chatH // the CHAT box's inner width: a line that ends here is never cut by box()
+	if m.mainPaneShown() {
+		vp.Width, vp.Height = m.chatWidth(), chatH // the CHAT box's inner width: a line that ends here is never cut by box()
+	}
 
-	budget := avail - 7 // left-column rows under the band
-	watH := 2 + len(m.watcherLines())
-	// the budget gives the SYSTEM tail its lines first (it is the panel
-	// that reads), but the boxes are drawn top down: WATCHERS, QUEUE,
-	// SYSTEM. The QUEUE keeps a 4-row floor.
-	queueFloor := 4
-	sysH := 0
-	if !m.sysOff {
-		if n := min(sysRows, budget-watH-2-queueFloor); n > 0 {
-			sysH = n + 2
+	var band []string
+	if !m.nowOff {
+		// the band's border breathes with playback: green, amber, idle grey
+		bord := bordIdle
+		if m.st != nil && m.st.Pos != nil {
+			if m.roomPaused() {
+				bord = bordPause
+			} else {
+				bord = bordPlay
+			}
 		}
+		bandTitle := "NOW PLAYING"
+		if m.st != nil && m.st.Pos != nil && m.roomPaused() {
+			bandTitle += " · PAUSED"
+		}
+		bandHint := ""
+		if m.duration > 0 && m.st != nil && m.st.Pos != nil && m.mode != modePick && m.mode != modePanels {
+			// overlays own the keys: the bar cannot be clicked and the
+			// ctrl nudge is dead there, so the hint must not promise them (F4)
+			bandHint = "click bar or ctrl+←/→ to seek" // there is a bar to click
+		}
+		band = box(m.width, bandTitle, bandHint, m.nowPlayingLines(m.width-4), bord)
 	}
-	if budget-watH-sysH < queueFloor {
-		watH = 2 // cramped: the watchers shrink, the queue floor wins
-	}
-	queueH := max(queueFloor, budget-watH-sysH) // stretches to fill the left column
 
-	// the band's border breathes with playback: green, amber, idle grey
-	bord := bordIdle
-	if m.st != nil && m.st.Pos != nil {
-		if m.roomPaused() {
-			bord = bordPause
-		} else {
-			bord = bordPlay
-		}
-	}
-	bandTitle := "NOW PLAYING"
-	if m.st != nil && m.st.Pos != nil && m.roomPaused() {
-		bandTitle += " · PAUSED"
-	}
-	bandHint := ""
-	if m.duration > 0 && m.st != nil && m.st.Pos != nil && m.mode != modePick {
-		// the picker owns the keys: the bar cannot be clicked and the
-		// ctrl nudge is dead there, so the hint must not promise them (F4)
-		bandHint = "click bar or ctrl+←/→ to seek" // there is a bar to click
-	}
-	band := box(m.width, bandTitle, bandHint, m.nowPlayingLines(m.width-4), bord)
 	var left []string
-	if watH > 2 {
-		left = append(left, box(leftW, fmt.Sprintf("WATCHERS (%d)", len(m.peers)+1), "", m.watcherLines(), bordWatch)...)
-	}
-	qBord := bordQueue // vivid pink: content
-	if len(m.queue) == 0 {
-		qBord = bordQueueIdle // muted orchid: same family, quieter than grey
-	}
-	queueTitle := fmt.Sprintf("QUEUE (%d)", len(m.queue))
-	if len(m.queue) > 0 {
-		queueTitle += " · /skip next" // the hint lives in the title, not in the rows
-	}
-	left = append(left, box(leftW, queueTitle, "", padLines(m.queueLines(queueH-2), queueH-2), qBord)...)
-	if sysH > 0 {
-		sys := m.renderSysLinesAt(leftW - 4)
-		shown := len(sys)
-		if shown > sysH-2 {
-			sys = sys[shown-(sysH-2):] // a glanceable tail, never a reading surface
-			shown = sysH - 2
+	if leftW > 0 {
+		showWatch := !m.watchOff
+		showQueue := !m.queueOff
+		showSys := !m.sysOff
+		// the roster never outgrows the column: its tail (offline, late
+		// joiners) yields first, with an overflow hint like the queue's
+		roster := m.watcherLines()
+		watLines, watH := roster, 0
+		queueFloor := 0
+		if showQueue {
+			queueFloor = min(4, budget)
 		}
-		for len(sys) < sysH-2 {
-			sys = append(sys, "")
+		if showWatch {
+			watLines = overflowTail(roster, budget-2)
+			watH = 2 + len(watLines)
 		}
-		left = append(left, box(leftW, "SYSTEM", fmt.Sprintf("%d-line tail", shown), sys, bordSys)...)
+		sysH := 0
+		if showSys {
+			if !showWatch && !showQueue {
+				sysH = budget
+			} else if n := min(sysRows, budget-watH-2-queueFloor); n > 0 {
+				sysH = n + 2
+			}
+		}
+		if showWatch && budget-watH-sysH < queueFloor {
+			// cramped: the roster shrinks to what the system tail and the
+			// queue floor leave; a one-row roster survives, an empty one
+			// does not (the box title still carries the count)
+			if keep := budget - sysH - queueFloor - 2; keep >= 1 {
+				watLines = overflowTail(roster, keep)
+				watH = 2 + len(watLines)
+			} else {
+				watLines, watH = nil, 0
+			}
+		}
+		queueH := 0
+		if showQueue {
+			// the queue stretches over the rest, never below its floor
+			queueH = max(queueFloor, budget-watH-sysH)
+		} else if showSys {
+			// queue hidden: system reclaims the leftover left-column rows
+			sysH = max(sysH, budget-watH)
+		}
+
+		if watH > 2 {
+			left = append(left, box(leftW, fmt.Sprintf("WATCHERS (%d)", len(m.peers)+1), "", watLines, bordWatch)...)
+		}
+		if queueH >= 3 {
+			qBord := bordQueue // vivid pink: content
+			if len(m.queue) == 0 {
+				qBord = bordQueueIdle // muted orchid: same family, quieter than grey
+			}
+			queueTitle := fmt.Sprintf("QUEUE (%d)", len(m.queue))
+			if len(m.queue) > 0 {
+				queueTitle += " · /skip next" // the hint lives in the title, not in the rows
+			}
+			left = append(left, box(leftW, queueTitle, "", padLines(m.queueLines(queueH-2), queueH-2), qBord)...)
+		}
+		if sysH >= 3 {
+			sys := m.renderSysLinesAt(leftW - 4)
+			shown := len(sys)
+			if shown > sysH-2 {
+				sys = sys[shown-(sysH-2):] // a glanceable tail, never a reading surface
+				shown = sysH - 2
+			}
+			for len(sys) < sysH-2 {
+				sys = append(sys, "")
+			}
+			left = append(left, box(leftW, "SYSTEM", fmt.Sprintf("%d-line tail", shown), sys, bordSys)...)
+		}
 	}
 
 	in := strings.TrimRight(m.input.View(), " ")
@@ -2173,11 +2304,8 @@ func (m Model) dashView() string {
 	// card's rows out of the CHAT viewport, so nothing overflows.
 	msg = append(m.lobbyLines(rightW-4), msg...)
 	msg = append(msg, m.menuLines(rightW-4)...) // Tab completion menu, when open
-	paneTitle := "CHAT"
-	if m.helpOpen {
-		paneTitle = "KEYS" // the pane shows what it is (UI-1)
-	}
-	right := box(rightW, paneTitle, "", strings.Split(vp.View(), "\n"), bordChat)
+
+	var right []string
 	if m.vibeH() > 0 {
 		// the equalizer border follows the state, like the band's: the
 		// paused amber is the same one the bars wear
@@ -2189,7 +2317,17 @@ func (m Model) dashView() string {
 				vBord = bordVibe
 			}
 		}
-		right = append(box(rightW, "EQUALIZER", m.vibeLabel(), m.vibePanel(rightW-4), vBord), right...)
+		right = append(right, box(rightW, "EQUALIZER", m.vibeLabel(), m.vibePanel(rightW-4), vBord)...)
+	}
+	if m.mainPaneShown() {
+		paneTitle := "CHAT"
+		switch {
+		case m.helpOpen:
+			paneTitle = "KEYS" // the pane shows what it is (UI-1)
+		case m.mode == modePanels:
+			paneTitle = "PANELS"
+		}
+		right = append(right, box(rightW, paneTitle, "", strings.Split(vp.View(), "\n"), bordChat)...)
 	}
 	right = append(right, box(rightW, "MESSAGE", "", msg, bordMsg)...)
 
@@ -2211,7 +2349,8 @@ func (m Model) dashView() string {
 			keyStyle.Render("[ctrl+←/→]") + hue("6").Render(fmt.Sprintf(" ±%.0fs · ", seekStep)) +
 			keyStyle.Render("[ctrl+shift+←/→]") + hue("6").Render(fmt.Sprintf(" ±%.0fs · ", seekStepBig)) +
 			keyStyle.Render("[ctrl+p]") + hue("141").Render(" files · ") +
-			keyStyle.Render("[F1 keys]") + hue("252").Render("")
+			keyStyle.Render("[F1 keys]") + " " +
+			keyStyle.Render("[F2 panes]")
 	if m.helpOpen {
 		// the keys pane owns the keys: the row must say what they do there
 		hotbar = dim.Render(m.helpHint())
@@ -2219,6 +2358,8 @@ func (m Model) dashView() string {
 		// the picker owns the keys: the hotbar's shortcuts are dead
 		// there, so the row must tell the truth instead (F4)
 		hotbar = dim.Render(m.pickControls())
+	} else if m.mode == modePanels {
+		hotbar = dim.Render(m.panelControls())
 	}
 
 	var b strings.Builder
@@ -2228,6 +2369,10 @@ func (m Model) dashView() string {
 	}
 	rows := max(len(left), len(right))
 	for i := 0; i < rows; i++ {
+		if leftW == 0 {
+			b.WriteString(padCut(right[i], rightW) + "\n")
+			continue
+		}
 		l, r := "", ""
 		if i < len(left) {
 			l = left[i]
@@ -2240,7 +2385,6 @@ func (m Model) dashView() string {
 		}
 		b.WriteString(l + " " + padCut(r, rightW) + "\n")
 	}
-	_ = avail
 	b.WriteString(hotbar) // no trailing \n: it would render one row past the viewport and scroll the header off
 	return b.String()
 }
@@ -2275,10 +2419,20 @@ func (m Model) menuLines(w int) []string {
 	return out
 }
 
-// vibeH: the equalizer drops out on short screens (or when the L1 lobby
-// card needs the rows) — chat survives first and the frame never overflows.
+// vibeH: the equalizer drops out when hidden (/panel eq), in zen mode, or
+// on short screens (incl. when the L1 lobby card needs the rows) — chat
+// survives first and the frame never overflows.
 func (m Model) vibeH() int {
-	if m.zen || m.height-15-10-m.lobbyCardH() < 4 {
+	if m.zen || m.eqOff {
+		return 0
+	}
+	if m.mainPaneShown() {
+		if m.colBudget()-10-5-m.lobbyCardH() < 4 {
+			return 0
+		}
+		return 10
+	}
+	if m.colBudget()-10-3-m.lobbyCardH() < 0 {
 		return 0
 	}
 	return 10
@@ -2293,12 +2447,17 @@ func (m Model) menuRows() int {
 	return min(len(m.compItems), menuMax)
 }
 
-// menuBudget caps what the menu may borrow: the chat never drops below
-// 4 rows. The budget comes from the CURRENT layout — the stacked and zen
-// layouts have no equalizer, so their chat is far taller than the
-// dashboard formula assumed (the candidates used to be squeezed into a
-// single row and never shown).
+// menuBudget caps what the menu may borrow: when chat is visible it never
+// drops below 4 rows; when chat is hidden the menu uses available space.
 func (m Model) menuBudget() int {
+	if !m.zen && !m.mainPaneShown() {
+		if m.dashOn() {
+			avail := max(0, m.colBudget()-m.vibeH()-3-m.lobbyCardH())
+			return min(m.menuRows(), avail)
+		}
+		_, avail, _, _, _ := m.layoutCore()
+		return min(m.menuRows(), max(0, avail))
+	}
 	_, vh, _, _, _ := m.layoutCore()
 	return min(m.menuRows(), max(0, vh-4))
 }
@@ -2322,13 +2481,15 @@ func (m Model) View() string {
 	var b strings.Builder
 	l1, l2 := m.headerLines(cw)
 	b.WriteString(l1 + "\n")
-	if !m.zen {
+	if !m.zen && !m.nowOff {
 		b.WriteString(l2 + "\n")
 		if showBar {
 			b.WriteString(m.progressBar(cw) + "\n")
 		}
 	}
-	b.WriteString(vp.View() + "\n")
+	if m.zen || m.mainPaneShown() {
+		b.WriteString(vp.View() + "\n")
+	}
 	for _, l := range m.menuLines(cw) { // stacked layout: the menu floats above the input
 		b.WriteString(l + "\n")
 	}
@@ -2705,11 +2866,12 @@ func (m Model) helpLines() []string {
 		"alt+m               mute",
 		title.Render("interface"),
 		"ctrl+p              file browser (pick / queue)",
+		"F2 or /panel        show/hide TUI panes (now, watchers, queue, system, eq, chat)",
 		"ctrl+z              movie mode · ctrl+g system pane",
 		"enter send · up/down history · pgup/pgdn scroll · tab complete",
 		"enter on empty input  resume the last-watched lobby (visible refusal when none)",
 		"",
-		"commands: /list /pick /play [file] /queue [file] /sub [sub] /subdelay <±sec> /skip /invite /help /quit",
+		"commands: /list /pick /play [file] /queue [file] /sub [sub] /subdelay <±sec> /skip /invite /panel [pane] /help /quit",
 		"picker: up/down move · enter play/enqueue · q queue · esc cancel",
 		dim.Render("legacy conhost: ctrl+z / ctrl+g are dead there — alt keys and F1 still work"),
 	}
@@ -2952,7 +3114,25 @@ func (m Model) footerLine(cw int) string {
 	} else if m.st != nil && m.st.Pos != nil {
 		right = dim.Render("alone — no room")
 	}
-	return joinLR(m.queuePreview(), right, cw)
+	preview := m.queuePreview()
+	if m.queueOff { // /panel queue hides the preview half; the gauge stays
+		preview = ""
+	}
+	return joinLR(preview, right, cw)
+}
+
+// overflowTail keeps the first n roster rows and replaces the rest with a
+// dim "+N more" hint (queueLines parity); a one-row budget keeps the first
+// row itself — the box title already carries the count.
+func overflowTail(lines []string, n int) []string {
+	if n < 1 || len(lines) <= n {
+		return lines
+	}
+	if n == 1 {
+		return lines[:1]
+	}
+	out := append([]string(nil), lines[:n-1]...)
+	return append(out, dim.Render(fmt.Sprintf("… +%d more", len(lines)-(n-1))))
 }
 
 func (m Model) queuePreview() string {
