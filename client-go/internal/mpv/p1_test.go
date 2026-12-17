@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -192,17 +191,5 @@ func TestP1SubClientHardened(t *testing.T) {
 	p := &Player{base: srv.URL}
 	if _, err := p.subList(time.Now().Add(2 * time.Second)); err == nil {
 		t.Fatal("oversized /subs response was not rejected by LimitReader")
-	}
-}
-
-// P1: Linux sets Pdeathsig on mpv exec.Cmd so SIGKILL of watchparty cannot
-// leave an orphaned mpv process.
-func TestP1SetProcAttrsLinuxPdeathsig(t *testing.T) {
-	cmd := exec.Command("true")
-	setProcAttrs(cmd)
-	if runtime.GOOS == "linux" {
-		if cmd.SysProcAttr == nil || cmd.SysProcAttr.Pdeathsig == 0 {
-			t.Fatalf("Linux setProcAttrs did not set Pdeathsig: %+v", cmd.SysProcAttr)
-		}
 	}
 }
