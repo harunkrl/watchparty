@@ -273,6 +273,18 @@ func waitTells(t *testing.T, eng *Engine) {
 	}
 }
 
+// waitScrub waits for the off-goroutine scrub settle worker (A5) to finish.
+func waitScrub(t *testing.T, eng *Engine) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !eng.ScrubIdle() {
+		if time.Now().After(deadline) {
+			t.Fatalf("scrub never settled")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 func (c fakeClock) Now() time.Time                  { return c.now }
 func (c fakeClock) Since(t time.Time) time.Duration { return c.since }
 
@@ -686,7 +698,8 @@ func TestInstantSeekSinglePost(t *testing.T) {
 	e, pl, po := newEngine(true)
 	e.OnMpvp(mpv.State{Pos: ptr(10), Pause: false}) // lastPos = 10
 	pl.setPos(60)                                   // user scrubbed
-	e.OnMpvEvent("seek")                            // instant path posts 60
+	e.OnMpvEvent("seek")                            // instant path posts 60 (off-goroutine scrub settle)
+	waitScrub(t, e)
 	e.OnMpvp(mpv.State{Pos: ptr(60), Pause: false}) // poll scrub-check skipped
 	if n := countType(t, po.all(t), "seek"); n != 1 {
 		t.Fatalf("seek posted %d times, want 1 (events: %v)", n, evType(t, po.all(t)))
@@ -814,6 +827,7 @@ func TestFollowerSeekPosts(t *testing.T) {
 	e.OnRoom(masterAt(10, false))
 	pl.setPos(60)
 	e.OnMpvEvent("seek") // user scrubbed
+	waitScrub(t, e)
 	if n := countType(t, po.all(t), "seek"); n != 1 || po.all(t)[0].T != 60 {
 		t.Fatalf("seek post wrong: %v", po.all(t))
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"math/rand"
@@ -175,14 +176,21 @@ func TestMpvExitNoticeIsHeldForTheFriend(t *testing.T) {
 	}
 }
 
-// W14: a double-clicked console closes with the process: the usage hint
-// must stay readable there.
+// W14 + P1: a double-clicked console closes with the process, so the usage
+// hint holds only when no args, no flags, and not --headless; terminal/CLI
+// invocations with flags or --headless must never hang on waitForEnter().
 func TestUsageHintIsHeldWithoutArgs(t *testing.T) {
-	if !usageExitHold(0) {
-		t.Fatal("no args (double-click) must hold the usage hint")
+	if !usageExitHold(0, 0, false) {
+		t.Fatal("no args, no flags (double-click) must hold the usage hint")
 	}
-	if usageExitHold(1) {
-		t.Fatal("a terminal user must not be held")
+	if usageExitHold(1, 0, false) {
+		t.Fatal("a terminal user with args must not be held")
+	}
+	if usageExitHold(0, 1, false) {
+		t.Fatal("a CLI invocation with flags must not be held")
+	}
+	if usageExitHold(0, 0, true) || usageExitHold(0, 1, true) {
+		t.Fatal("--headless must never block waiting for Enter")
 	}
 }
 
@@ -387,5 +395,122 @@ func TestReportPostLost(t *testing.T) {
 	reportPostLost(&buf, true)
 	if buf.Len() != 0 {
 		t.Fatalf("a delivered flush must print nothing: %q", buf.String())
+	}
+}
+
+// P0: pressing Enter at the friend-flow nick prompt must accept the
+// remembered last.Nick shown in the prompt, not fall back to $USER.
+func TestFriendFlowRememberedNickKeptOnEnter(t *testing.T) {
+	if got := resolveFriendNick("osuser", "ada", ""); got != "ada" {
+		t.Fatalf("Enter on remembered nick = %q, want %q", got, "ada")
+	}
+	if got := resolveFriendNick("osuser", "ada", "bob"); got != "bob" {
+		t.Fatalf("explicit nick override = %q, want %q", got, "bob")
+	}
+	if got := resolveFriendNick("osuser", "", ""); got != "osuser" {
+		t.Fatalf("fallback to defaultNick = %q, want %q", got, "osuser")
+	}
+}
+
+// P0: pressing Enter on a remembered bare address (e.g. edited in Notepad
+// without http://) must normalize it instead of passing a schemeless URL.
+func TestResolveServerInputNormalizesRememberedBareURL(t *testing.T) {
+	if got := resolveServerInput("", "192.168.1.181:8090"); got != "http://192.168.1.181:8090" {
+		t.Fatalf("bare remembered URL = %q, want http://192.168.1.181:8090", got)
+	}
+	if got := resolveServerInput("", "http://10.0.0.5:8090"); got != "http://10.0.0.5:8090" {
+		t.Fatalf("full remembered URL = %q, want http://10.0.0.5:8090", got)
+	}
+	if got := resolveServerInput("", "not a host"); got != "" {
+		t.Fatalf("invalid remembered URL = %q, want empty", got)
+	}
+}
+
+// P0: sharing one bufio.Reader across prompts preserves pasted/piped
+// multi-line input instead of discarding the second line.
+func TestSharedPromptReaderPreservesMultiLineInput(t *testing.T) {
+	r := bufio.NewReader(strings.NewReader("192.168.1.5:8090\nada\n"))
+	var out bytes.Buffer
+	line1, ok1 := readPromptLine(r, &out, "url: ")
+	line2, ok2 := readPromptLine(r, &out, "nick: ")
+	if !ok1 || line1 != "192.168.1.5:8090" {
+		t.Fatalf("first line = (%q, %v), want (192.168.1.5:8090, true)", line1, ok1)
+	}
+	if !ok2 || line2 != "ada" {
+		t.Fatalf("second line = (%q, %v), want (ada, true)", line2, ok2)
+	}
+}
+
+// P0: buildVersion revision formatting must not panic on short revisions.
+func TestFormatRevShortAndLong(t *testing.T) {
+	if got := formatRev("abc", ""); got != "abc" {
+		t.Fatalf("short rev = %q, want abc", got)
+	}
+	if got := formatRev("0123456789abcdef", "-dirty"); got != "01234567-dirty" {
+		t.Fatalf("long rev = %q, want 01234567-dirty", got)
+	}
+}
+
+// P1 (B7): client IDs must use 8 hex chars from crypto/rand (4.29B space,
+// replacing the 1/9000 birthday-collision space).
+func TestNewClientIDFormatAndEntropy(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 64; i++ {
+		id := newClientID("ada")
+		if !strings.HasPrefix(id, "ada-") {
+			t.Fatalf("id missing nick prefix: %q", id)
+		}
+		suf := strings.TrimPrefix(id, "ada-")
+		if len(suf) != 8 {
+			t.Fatalf("id suffix len = %d (%q), want 8 hex chars", len(suf), id)
+		}
+		for _, c := range suf {
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				t.Fatalf("id suffix not lowercase hex: %q", id)
+			}
+		}
+		if seen[id] {
+			t.Fatalf("duplicate client ID in 64 draws: %q", id)
+		}
+		seen[id] = true
+	}
+}
+
+// P1: sanitizeNick strips newlines/control chars and caps to 32 runes
+// (matching server.js clean(nick, 32)) so CLI --name cannot corrupt
+// last-server.txt, inject escapes, or exceed /events id length limits.
+func TestSanitizeNickAndSaveLastServer(t *testing.T) {
+	if got := sanitizeNick("  ada\n\r\x1b\x07bob  "); got != "adabob" {
+		t.Fatalf("sanitizeNick = %q, want adabob", got)
+	}
+	longNick := strings.Repeat("ş", 50)
+	gotLong := sanitizeNick(longNick)
+	if len([]rune(gotLong)) != maxNickRunes {
+		t.Fatalf("sanitizeNick long rune count = %d, want %d", len([]rune(gotLong)), maxNickRunes)
+	}
+	if id := newClientID(gotLong); len(id) > 128 {
+		t.Fatalf("newClientID(%q) len=%d exceeds server 128-char cap", gotLong, len(id))
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "last-server.txt")
+	old := lastServerPath
+	lastServerPath = func() string { return path }
+	defer func() { lastServerPath = old }()
+
+	// Concurrent saves must not race on a single fixed .tmp path.
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func() {
+			errs <- saveLastServer("http://10.0.0.5:8090", "ada\nbad")
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent saveLastServer failed: %v", err)
+		}
+	}
+	got := loadLastServer()
+	if got.URL != "http://10.0.0.5:8090" || got.Nick != "adabad" {
+		t.Fatalf("loaded %+v after sanitized concurrent save", got)
 	}
 }

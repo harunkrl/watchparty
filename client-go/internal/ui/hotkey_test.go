@@ -111,8 +111,11 @@ func TestBarClickSeeksTheLocalPlayer(t *testing.T) {
 	pos := 10.0
 	m.duration = 100
 	m.st = &sync.UiState{Pos: &pos}
-	// the stacked layout draws the bar on row 3, from column 3 to 3+cw
-	m.barClick(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: 41, Y: 3})
+	elapsed, total := clockStr(pos), clockStr(m.duration)
+	left := 3 + lipgloss.Width(elapsed)
+	barW := max(8, m.contentWidth()-lipgloss.Width(elapsed)-lipgloss.Width(total)-4)
+	// the stacked layout draws the bar on row 3, starting after border+pad+elapsed+space
+	m.barClick(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: left + barW/2, Y: 3})
 	waitTells(t, e)
 	if len(pl.seeks) != 1 {
 		t.Fatalf("the click did not seek the local player: %v", pl.seeks)
@@ -142,8 +145,8 @@ func TestDashBarClickMapsToTheClickedCell(t *testing.T) {
 	m.duration = 100
 	m.st = &sync.UiState{Pos: &pos}
 	elapsed, total := clockStr(pos), clockStr(m.duration)
-	left := 3 + lipgloss.Width(elapsed) + 1 // border + padding + label + space
-	barW := m.width - 4 - lipgloss.Width(elapsed) - lipgloss.Width(total) - 4
+	left := 3 + lipgloss.Width(elapsed) // col 0 border + col 1 pad + elapsed + space
+	barW := max(8, m.width-4-lipgloss.Width(elapsed)-lipgloss.Width(total)-4)
 	x := left + barW/2
 	m.dashBarClick(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: x, Y: 5})
 	waitTells(t, e)

@@ -38,9 +38,9 @@ func TestViewFitsTerminal(t *testing.T) {
 	// the stacked layout (< 100 columns) is checked too: it has no boxes
 	// to truncate a long title, so the header and the input row must
 	// fit the frame themselves (A3-UI2/A3-UI3).
-	for _, h := range []int{20, 24, 26, 27, 28, 30, 36, 40, 44, 50} {
+	for _, h := range []int{20, 21, 24, 26, 27, 28, 29, 30, 36, 40, 44, 50} {
 		for _, w := range []int{60, 80, 99, 100, 110, 118, 130, 160} {
-			for _, tc := range []string{"connecting", "playing", "menu", "picker", "sysoff", "zen", "menu-playing"} {
+			for _, tc := range []string{"connecting", "playing", "menu", "picker", "sysoff", "zen", "menu-playing", "lobby", "lobby-menu", "lobby-zen"} {
 				m := New("sen", nil, nil, true, nil)
 				mm, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 				m = mm.(Model)
@@ -55,16 +55,19 @@ func TestViewFitsTerminal(t *testing.T) {
 					m.now, m.duration = "vid.mp4", 64
 					send(room.Event{Type: "join", Nick: "o"})
 					send(room.Event{Type: "chat", Nick: "o", Text: "selam"})
+				case "lobby", "lobby-menu", "lobby-zen":
+					send(room.Event{Type: "hello", Now: "vid.mp4", Invite: "http://10.0.0.5:8090", Roster: []string{"sen"}})
+					send(sync.UiState{Lobby: &sync.Lobby{Now: "vid.mp4", Pos: &pos, Paused: true}})
 				}
 				switch tc {
-				case "menu", "menu-playing":
+				case "menu", "menu-playing", "lobby-menu":
 					m.input.SetValue("/")
 					m = m.openMenu()
 				case "picker":
 					send(tea.KeyMsg{Type: tea.KeyCtrlP})
 				case "sysoff":
 					send(tea.KeyMsg{Type: tea.KeyCtrlG})
-				case "zen":
+				case "zen", "lobby-zen":
 					send(tea.KeyMsg{Type: tea.KeyCtrlZ})
 				}
 				m = m.stepEq()

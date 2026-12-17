@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -57,20 +59,20 @@ type Event struct {
 // room for 45s.
 var readIdle = 25 * time.Second
 
-// Client is one room connection. The two http.Clients split timeouts:
-// SSE must live forever (ctx cancels it), calls are capped like client.py.
+// Client is one room connection. Stream creates a per-call transport with
+// ResponseHeaderTimeout=ReadIdle (falling back to package readIdle); call caps
+// short POST/GET requests.
 type Client struct {
-	Base   string
-	ID     string
-	stream *http.Client
-	call   *http.Client
+	Base     string
+	ID       string
+	ReadIdle time.Duration // optional per-client SSE idle/header timeout; 0 uses readIdle
+	call     *http.Client
 }
 
 func New(base, id string) *Client {
 	return &Client{
-		Base:   strings.TrimRight(base, "/"),
-		ID:     id,
-		stream: &http.Client{},
+		Base: strings.TrimRight(base, "/"),
+		ID:   id,
 		// DisableKeepAlives: the server (node) reaps idle connections after
 		// ~5s; a rare POST reusing such a connection times out instead of
 		// being processed. Heartbeat posts are 2s apart so a fresh
@@ -90,18 +92,47 @@ func New(base, id string) *Client {
 // nothing, and resetting the reconnect backoff there would hammer the
 // server (m2-S4).
 func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onConnect ...func()) error {
+	idle := c.ReadIdle
+	if idle <= 0 {
+		idle = readIdle
+	}
 	u := fmt.Sprintf("%s/events?id=%s&nick=%s", c.Base, url.QueryEscape(c.ID), url.QueryEscape(nick))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := c.stream.Do(req)
+	// Clone DefaultTransport per Stream call so ResponseHeaderTimeout honors
+	// readIdle (incl. test overrides) without mutating shared global transport:
+	// a server that accepts TCP and stalls before response headers must trip
+	// reconnect instead of hanging Stream forever. Comma-ok guards against a
+	// non-*http.Transport DefaultTransport replacement (R10).
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.ResponseHeaderTimeout = idle
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("server said %s", resp.Status)
+	}
 	connected := false
-	// Watchdog: closes the body if no scanner progress for readIdle, so
+	// Watchdog: closes the body if no scanner progress for idle, so
 	// the scanner errors out and the outer reconnect backoff takes over.
 	// Go's stdlib has no client-side per-read deadline API (NewResponseController
 	// requires http.ResponseWriter, the server side), so we achieve the
@@ -111,7 +142,7 @@ func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onCo
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTimer(readIdle)
+		t := time.NewTimer(idle)
 		defer t.Stop()
 		for {
 			select {
@@ -124,7 +155,7 @@ func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onCo
 					default:
 					}
 				}
-				t.Reset(readIdle)
+				t.Reset(idle)
 			case <-t.C:
 				resp.Body.Close() // unblocks scanner; outer defer is idempotent
 				return
@@ -171,7 +202,13 @@ func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onCo
 			return ctx.Err()
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
 // Post sends one command to /cmd with our id attached (client.py parity:

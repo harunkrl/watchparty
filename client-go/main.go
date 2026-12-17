@@ -5,7 +5,9 @@ package main
 import (
 	"bufio"
 	"context"
+	crand "crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	stdsync "sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -93,18 +96,12 @@ func main() {
 		// friend flow (plan section 0): unzip, double-click, answer, watch
 		last := loadLastServer()
 		base = askURL(last.URL)
-		def := *name
-		if last.Nick != "" {
-			def = last.Nick
-		}
-		if nick := askLine(fmt.Sprintf("your name [%s]: ", def)); nick != "" {
-			*name = nick
-		}
+		*name = askNick(*name, last.Nick)
 		// the address is remembered only after it worked (see the hello)
 	} else {
 		if len(args) != 1 { // url-first ordering would silently drop later flags
 			fmt.Fprintln(os.Stderr, usage)
-			if usageExitHold(len(args)) {
+			if usageExitHold(len(args), flag.NFlag(), *headless) {
 				waitForEnter() // the console closes with the process: let the user read it
 			}
 			os.Exit(2)
@@ -116,8 +113,9 @@ func main() {
 		}
 	}
 
-	// id format is client.py parity: name-1234
-	id := fmt.Sprintf("%s-%d", *name, 1000+rand.Intn(9000))
+	*name = sanitizeNick(*name)
+	// higher-entropy client id: nick-<8hex> (B7) avoids 1/9000 birthday collisions
+	id := newClientID(*name)
 	api := room.New(base, id)
 	player, err := mpv.Start(base, strings.Fields(os.Getenv("WATCHPARTY_MPV")))
 	if err != nil {
@@ -143,6 +141,8 @@ func main() {
 	signal.Notify(sigc, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigc)
 	gate := &exitGate{}
+	var prog atomic.Pointer[tea.Program]
+	var sigExited atomic.Bool
 	// The engine exists before the signal goroutine: every exit path must
 	// be able to flush the queued posts (the master ruling: DRAIN).
 	engine := &sync.Engine{
@@ -163,17 +163,39 @@ func main() {
 			// next signal wins.
 			<-sigc
 		}
+		sigExited.Store(true)
+		if tp := prog.Load(); tp != nil {
+			// restore alt-screen / raw mode / mouse reporting before exiting
+			tp.Kill()
+			done := make(chan struct{})
+			go func() {
+				tp.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(500 * time.Millisecond):
+				_ = tp.ReleaseTerminal()
+			}
+		}
 		// F7: the signal path is an exit path too — the verdict goes to
 		// stderr like the other two (the TUI frame dies with the process)
 		reportPostLost(os.Stderr, engine.Drain(drainBudget)) // the last action must reach the room
 		player.Close()
+		engine.Close()
 		os.Exit(1)
 	}()
 
 	var mpvExited atomic.Bool
 	var p *tea.Program
+	var headlessOut io.Writer
 	if *headless {
-		engine.Logf = func(f string, a ...any) { fmt.Printf(f+"\n", a...) }
+		headlessOut = &syncWriter{w: os.Stdout}
+		// A6: headless engine logs ride the same non-blocking logPump as the
+		// TUI so a stalled stdout pipe can never block engine.mu.
+		pump := newLogPump(func(line string) { fmt.Fprintln(headlessOut, line) })
+		go pump.drain()
+		engine.Logf = pump.logf
 	} else {
 		// engine logs must go through the program: writing to stderr while
 		// the bubbletea renderer owns the screen corrupts the frame
@@ -199,13 +221,18 @@ func main() {
 				return
 			case st = <-chMpv:
 			}
+			if ctx.Err() != nil {
+				return
+			}
 			if st.Exited {
 				mpvExited.Store(true)
 				if *headless {
 					fmt.Fprintln(os.Stderr, "> mpv exited or stopped talking - restart the client")
 					gate.beginClean() // this path owns the exit from here
+					reportPostLost(os.Stderr, engine.Drain(drainBudget))
 					cancel()
 					player.Close()
+					engine.Close()
 					os.Exit(1)
 				}
 				p.Send(ui.MpvExitedMsg{})
@@ -228,7 +255,7 @@ func main() {
 			secs := int(delay.Round(time.Second).Seconds())
 			note := fmt.Sprintf("> [conn] lost (%v), retrying in %ds", err, secs)
 			if *headless {
-				fmt.Println(note)
+				fmt.Fprintln(headlessOut, note)
 			} else {
 				p.Send(ui.ReconnectingMsg{Note: note, Try: attempt, Delay: secs})
 			}
@@ -241,11 +268,12 @@ func main() {
 	}()
 
 	if *headless {
-		err := ui.Run(*name, api, player, engine, chRoom, os.Stdin, os.Stdout)
+		err := ui.Run(*name, api, player, engine, chRoom, os.Stdin, headlessOut)
 		gate.beginClean()
-		_ = engine.Drain(drainBudget) // the last action must reach the room
+		reportPostLost(os.Stderr, engine.Drain(drainBudget)) // the last action must reach the room
 		cancel()
 		player.Close()
+		engine.Close()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -282,12 +310,18 @@ func main() {
 		p.Send(ui.StreamClosedMsg{})
 	}()
 
+	prog.Store(p)
 	if _, err := p.Run(); err != nil {
+		if sigExited.Load() {
+			// signal goroutine owns terminal restore, drain, reap and exit
+			select {}
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		gate.beginClean() // this path owns the exit from here
 		reportPostLost(os.Stderr, engine.Drain(drainBudget))
 		cancel()
 		player.Close()
+		engine.Close()
 		if friendFlow {
 			waitForEnter()
 		}
@@ -297,6 +331,7 @@ func main() {
 	reportPostLost(os.Stderr, engine.Drain(drainBudget)) // the last action must reach the room
 	cancel()                                             // risk H: cancel ctx first, ...
 	player.Close()                                       // ...then reap mpv (TERM -> 2s -> Kill, risk C)
+	engine.Close()
 	if note := mpvExitNotice(friendFlow, mpvExited.Load()); note != "" {
 		// the console closes with the process: the reason must be read
 		fmt.Fprintln(os.Stderr, note)
@@ -329,9 +364,57 @@ func mpvExitNotice(friendFlow, mpvExited bool) string {
 }
 
 // usageExitHold: a double-clicked console closes with the process, so
-// the usage hint waits for a keypress there; a terminal user reads it
-// as it scrolls by.
-func usageExitHold(argc int) bool { return argc == 0 }
+// the usage hint waits for a keypress there; terminal / --headless /
+// flagged invocations must never block waiting for Enter.
+func usageExitHold(argc, nflag int, headless bool) bool {
+	return argc == 0 && nflag == 0 && !headless
+}
+
+// maxNickRunes matches server.js clean(nick, 32) so a long CLI --name
+// cannot inflate /events id past the server's 128-char cap.
+const maxNickRunes = 32
+
+// sanitizeNick strips ASCII control chars (incl. CR/LF/ESC/BEL), trims
+// surrounding whitespace, and caps length to maxNickRunes so a CLI --name
+// cannot corrupt last-server.txt, inject escapes, or trip /events id limits.
+func sanitizeNick(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
+	if runes := []rune(trimmed); len(runes) > maxNickRunes {
+		return string(runes[:maxNickRunes])
+	}
+	return trimmed
+}
+
+// newClientID builds a high-entropy client id ("<nick>-<8hex>") using
+// crypto/rand, falling back to math/rand if crypto/rand fails.
+func newClientID(nick string) string {
+	var b [4]byte
+	if _, err := crand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%s-%s", nick, hex.EncodeToString(b[:]))
+	}
+	return fmt.Sprintf("%s-%08x", nick, rand.Uint32())
+}
+
+// syncWriter serializes concurrent writes to headless stdout across the
+// input loop, room-event printer, reconnect loop, and logPump drainer.
+type syncWriter struct {
+	mu stdsync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
 
 func defaultNick() string {
 	if n := os.Getenv("USER"); n != "" {
@@ -340,16 +423,49 @@ func defaultNick() string {
 	return os.Getenv("USERNAME")
 }
 
+// stdinReader is shared across all friend-flow prompts (askLine /
+// waitForEnter) so buffered or pasted multi-line input is never lost.
+var stdinReader = bufio.NewReader(os.Stdin)
+
+// readPromptLine prints a prompt and reads one line from r.
+func readPromptLine(r *bufio.Reader, out io.Writer, prompt string) (string, bool) {
+	fmt.Fprint(out, prompt)
+	line, err := r.ReadString('\n')
+	if err != nil && line == "" {
+		return "", false
+	}
+	return strings.TrimSpace(line), true
+}
+
 // askLine prints a prompt and reads one stdin line (friend onboarding).
 func askLine(prompt string) string {
-	fmt.Print(prompt)
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil && line == "" {
+	line, ok := readPromptLine(stdinReader, os.Stdout, prompt)
+	if !ok {
 		fmt.Fprintln(os.Stderr, "\nno input — exiting")
 		waitForEnter()
 		os.Exit(2)
 	}
-	return strings.TrimSpace(line)
+	return line
+}
+
+// resolveFriendNick picks the nickname for the friend flow: a remembered
+// nick overrides defaultNick as the prompt default, and pressing Enter
+// accepts that prompted default instead of falling back to defaultNick.
+func resolveFriendNick(defaultName, lastNick, typed string) string {
+	def := defaultName
+	if lastNick != "" {
+		def = lastNick
+	}
+	if typed != "" {
+		return typed
+	}
+	return def
+}
+
+// askNick prompts for a nickname using lastNick (or defaultName) as default.
+func askNick(defaultName, lastNick string) string {
+	def := resolveFriendNick(defaultName, lastNick, "")
+	return resolveFriendNick(defaultName, lastNick, askLine(fmt.Sprintf("your name [%s]: ", def)))
 }
 
 // urlPrompt is the friend-flow prompt: the bare address form. The
@@ -372,7 +488,17 @@ func bareAddr(s string) string {
 // error would vanish unread. A closed stdin returns at once.
 func waitForEnter() {
 	fmt.Fprintln(os.Stderr, "press Enter to close")
-	_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+	_, _ = stdinReader.ReadString('\n')
+}
+
+// resolveServerInput resolves one URL prompt answer against def: Enter
+// accepts def (normalized, so a bare address edited into last-server.txt
+// still gets its http:// scheme).
+func resolveServerInput(s, def string) string {
+	if s == "" && def != "" {
+		return normalizeServerURL(def)
+	}
+	return normalizeServerURL(s)
 }
 
 // askURL asks until the answer is a usable server address (3 tries).
@@ -380,10 +506,7 @@ func waitForEnter() {
 func askURL(def string) string {
 	for i := 0; i < 3; i++ {
 		s := askLine(urlPrompt(def))
-		if s == "" && def != "" {
-			return def
-		}
-		if u := normalizeServerURL(s); u != "" {
+		if u := resolveServerInput(s, def); u != "" {
 			return u
 		}
 		fmt.Println("that is not a server address — ask the host for it")
@@ -563,15 +686,26 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 
 // saveLastServer remembers the server and the nick for the next start
 // (best effort: a read-only folder must not break the run — the caller
-// warns and continues). The write is atomic: a half-written file would
-// leave the next start with a truncated (garbage) address (A5 W11).
+// warns and continues). The write is atomic via a unique temp file in the
+// same directory + rename so concurrent local clients never race on one
+// fixed .tmp path and a half-written file cannot truncate the address.
 func saveLastServer(url, nick string) error {
 	path := lastServerPath()
 	if path == "" {
 		return nil
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(url+"\n"+nick+"\n"), 0o644); err != nil {
+	nick = sanitizeNick(nick)
+	f, err := os.CreateTemp(filepath.Dir(path), "last-server-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.WriteString(url + "\n" + nick + "\n"); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -600,8 +734,15 @@ func buildVersion() string {
 			}
 		}
 	}
+	return formatRev(rev, dirty)
+}
+
+func formatRev(rev, dirty string) string {
 	if rev == "" {
 		return "(unknown: not built from a git checkout)"
 	}
-	return rev[:8] + dirty
+	if len(rev) > 8 {
+		rev = rev[:8]
+	}
+	return rev + dirty
 }

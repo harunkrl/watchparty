@@ -85,10 +85,12 @@ func TestSubDelayHintTellsExpandProperties(t *testing.T) {
 	}
 }
 
-// The /sub attach is a sub-add tell with the select flag — never a
-// loadfile (the film must keep playing).
+// The /sub attach is a sub-add command with the select flag — never a
+// loadfile (the film must keep playing) — and reads mpv's reply so a
+// rejection returns an error instead of false success.
 func TestAttachSubTellsSubAddSelect(t *testing.T) {
-	p, fake := newRecordingPlayer(t)
+	p, fake := newFakePlayer(t, map[string]any{"http://127.0.0.1:1/sub/movie.tr.srt": true})
+	fake.tells = make(chan []any, 8)
 	if err := p.AttachSub("movie.tr.srt"); err != nil {
 		t.Fatalf("the attach command failed: %v", err)
 	}

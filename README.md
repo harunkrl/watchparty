@@ -27,10 +27,10 @@ Tailnet and home LAN only by design: **no auth, no TLS. Do not port-forward this
 ## Requirements
 
 - Host: [Node](https://nodejs.org) 18+, videos in a folder, [Tailscale](https://tailscale.com)
-- Guests: the watchparty binary ([release zips](../../releases); the Windows
-  zip bundles a portable mpv — nothing else to install) + Tailscale
-- Building from source: Go 1.26+ (`cd client-go && go build`)
-- On NixOS: `nix-shell -p mpv` (or add mpv to your profile)
+- Guests: the watchparty client ([release zips](../../releases)) and Tailscale.
+  The Windows bundle includes mpv. On Linux and macOS, install `mpv` and make
+  sure it is on your `PATH` (on NixOS, use `nix-shell -p mpv` or add it to your profile).
+- Building from source: Go 1.26+ to build the client and mpv to run it.
 
 ## Quickstart
 
@@ -45,11 +45,27 @@ Guest (e.g. in Spain): unzip the release, then either double-click the
 binary (it asks for the server URL) or:
 
 ```sh
-./watchparty --name bo http://<your-tailscale-ip>:8090
+./watchparty --name bo http://SERVER_TAILSCALE_IP:8090
 ```
 
-Press `F1` in the client for the full key sheet (pause, seek, volume,
-mute, the file picker) — every other key keeps working while it is open.
+If no release zip is available, a guest on Linux or macOS can install Go
+and mpv, then build and join from the cloned repository:
+
+```sh
+cd client-go
+go build -o watchparty .
+./watchparty --name bo http://SERVER_TAILSCALE_IP:8090
+```
+
+Replace `SERVER_TAILSCALE_IP` with the server's address. A guest does not need
+Node or `--master`. If the LAN address does not respond, try the server's
+Tailscale address; check `/health` in your browser before launching the client.
+
+Press `F1` for the key sheet. Scroll with the arrow keys, Page Up/Down, or
+mouse wheel; `F1` or `Esc` returns to the previous pane. Over chat, you can
+still type a draft and use direct playback shortcuts; sending and Tab
+completion wait until the sheet closes. `Ctrl+P` shows the file picker
+before it can accept a selection.
 
 Everything you type goes to the room as chat. Commands start with `/`:
 
@@ -88,10 +104,10 @@ on the left; chat and input on the right):
 | `alt+←` / `alt+→` | seek everyone ∓5 s / ±5 s (same as `ctrl+←/→`) |
 | `alt+↑` / `alt+↓` | your own subtitle timing ±0.5 s — local, the room never hears it |
 | `alt+m` | mute your own player — local, the room never hears it |
-| `F1` | a keys sheet: every other key keeps working while it is open |
+| `F1` | open or close the scrollable key sheet |
 | `ctrl+z` | movie mode: collapse to one status line + chat + input |
 | `ctrl+g` | hide/show the system pane (join/leave/sync chatter) |
-| mouse wheel | scroll the chat |
+| mouse wheel | scroll the chat or the open key sheet |
 | click on the bar | seek everyone there (stacked layout) |
 
 While the file list is open it owns the keys: `↑`/`↓` move, `enter` does
@@ -160,7 +176,7 @@ The client does not call it — it pairs the subtitles itself from `/subs`.
 
 ```sh
 node tests/smoke.mjs   # spawns its own server on a random port
-cd client-go && go build && go vet ./... && go test -race ./... && go test -tags audit3 ./internal/... && cd ..   # the mpv tests drive this binary
+cd client-go && go build -o watchparty . && go vet ./... && go test -race ./... && go test -tags audit3 ./internal/... && cd ..   # the mpv tests drive this binary
 nix-shell -p mpv ffmpeg --run "node tests/integration.mjs"   # real-mpv Phase A (skips if mpv/ffmpeg missing)
 nix-shell -p mpv ffmpeg --run "node tests/pause_sync.mjs"   # two real clients: pause/resume/seek sync, both directions
 nix-shell -p mpv ffmpeg --run "node tests/soak.mjs"         # both sides act; no echo storms, convergence holds

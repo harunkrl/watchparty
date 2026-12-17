@@ -18,23 +18,59 @@ import (
 
 // Run reads commands from in until EOF (Ctrl+D) or "quit", printing room
 // events to out while feeding the sync engine (plan H: headless exits on
-// stdin EOF).
+// stdin EOF). Concurrent writes to out are serialized and the room-event
+// goroutine is joined before Run returns.
 func Run(nick string, api *room.Client, player *mpv.Player, engine *sync.Engine, roomCh <-chan room.Event, in io.Reader, out io.Writer) error {
-	fmt.Fprintln(out, cmd.Usage)
-	inv := &inviteStore{} // L1b G4: /invite must answer honestly, never silent
-	go func() {           // room events -> log + engine (TUI dispatcher parity)
-		for ev := range roomCh {
-			if ev.Type == "hello" {
-				inv.set(ev.Invite, ev.InviteAlt) // stored before the line prints (§6 parity)
-				if line := inv.line(); line != "" {
-					fmt.Fprintln(out, ">", line)
+	w := &lockedWriter{w: out}
+	fmt.Fprintln(w, cmd.Usage)
+	st := &headlessState{} // L1b G4 + bare queue listing
+	stop := make(chan struct{})
+	roomDone := make(chan struct{})
+	handleRoom := func(ev room.Event) {
+		switch ev.Type {
+		case "hello":
+			st.setInvite(ev.Invite, ev.InviteAlt) // stored before the line prints (§6 parity)
+			st.setQueue(ev.Queue)
+			if line := st.inviteLine(); line != "" {
+				fmt.Fprintln(w, ">", line)
+			}
+		case "queue":
+			st.setQueue(ev.Queue)
+		}
+		if line := RenderEvent(ev, nick); line != "" {
+			fmt.Fprintln(w, line)
+		}
+		engine.OnRoom(ev)
+	}
+	go func() { // room events -> log + engine (TUI dispatcher parity)
+		defer close(roomDone)
+		for {
+			select {
+			case ev, ok := <-roomCh:
+				if !ok {
+					return
+				}
+				handleRoom(ev)
+			case <-stop:
+				// drain any already-buffered events before stopping so
+				// short-lived / closed-stdin runs do not drop queued prints
+				for {
+					select {
+					case ev, ok := <-roomCh:
+						if !ok {
+							return
+						}
+						handleRoom(ev)
+					default:
+						return
+					}
 				}
 			}
-			if line := RenderEvent(ev, nick); line != "" {
-				fmt.Fprintln(out, line)
-			}
-			engine.OnRoom(ev)
 		}
+	}()
+	defer func() {
+		close(stop)
+		<-roomDone
 	}()
 	sc := bufio.NewScanner(in)
 	for sc.Scan() {
@@ -46,58 +82,65 @@ func Run(nick string, api *room.Client, player *mpv.Player, engine *sync.Engine,
 			// bare text is chat: the headless adapter is verb-first, so
 			// anything that is not a known verb goes to the room as chat
 			if utf8.RuneCountInString(line) > cmd.ChatMaxLen {
-				fmt.Fprintf(out, "> chat too long (max %d chars)\n", cmd.ChatMaxLen)
+				fmt.Fprintf(w, "> chat too long (max %d chars)\n", cmd.ChatMaxLen)
 				continue
 			}
-			fmt.Fprintf(out, "[%s] %s\n", nick, line) // local echo
-			report(out, api.Post(room.Event{Type: "chat", Nick: nick, Text: line}))
+			fmt.Fprintf(w, "[%s] %s\n", nick, line) // local echo
+			report(w, api.Post(room.Event{Type: "chat", Nick: nick, Text: line}))
 			continue
 		}
 		c, err := cmd.Parse(line)
 		if err != nil {
-			fmt.Fprintln(out, ">", err)
+			fmt.Fprintln(w, ">", err)
 			continue
 		}
 		switch c.Kind {
 		case cmd.Quit:
 			return nil
 		case cmd.Help:
-			fmt.Fprintln(out, ">", cmd.Usage)
+			fmt.Fprintln(w, ">", cmd.Usage)
 		case cmd.Chat:
-			fmt.Fprintf(out, "[%s] %s\n", nick, c.Arg) // local echo
-			report(out, api.Post(room.Event{Type: "chat", Nick: nick, Text: c.Arg}))
+			fmt.Fprintf(w, "[%s] %s\n", nick, c.Arg) // local echo
+			report(w, api.Post(room.Event{Type: "chat", Nick: nick, Text: c.Arg}))
 		case cmd.List, cmd.Pick: // headless has no cursor UI; pick falls back to list
 			files, err := api.Files()
 			if err != nil {
-				fmt.Fprintln(out, "> err:", err)
+				fmt.Fprintln(w, "> err:", err)
 				continue
 			}
 			for _, f := range files {
-				fmt.Fprintln(out, "  "+f)
+				fmt.Fprintln(w, "  "+f)
 			}
 		case cmd.Play:
-			fmt.Fprintf(out, "> playing %s\n", c.Arg) // client.py parity
-			if _, err := player.StartLoad(c.Arg); err != nil {
-				fmt.Fprintln(out, "> err:", err)
+			fmt.Fprintf(w, "> playing %s\n", c.Arg) // client.py parity
+			if engine != nil && engine.Player != nil {
+				if err := engine.Play(c.Arg); err != nil {
+					fmt.Fprintln(w, "> err:", err)
+				}
 				continue
 			}
-			// F1: the sidecar attach is the ENGINE's job (the poll hook
-			// attaches it as soon as the file is live) — the headless
-			// private WaitLive+AttachSubs goroutine is gone: it attached
-			// nothing when the file went live late, and it could attach
-			// twice.
-			engine.OwnLoad(c.Arg) // our own load never echoes back; the engine must know (F3)
-			report(out, api.Post(room.Event{Type: "load", Name: c.Arg}))
+			if _, err := player.StartLoad(c.Arg); err != nil {
+				fmt.Fprintln(w, "> err:", err)
+				continue
+			}
+			if engine != nil {
+				engine.OwnLoad(c.Arg)
+			}
+			report(w, api.Post(room.Event{Type: "load", Name: c.Arg}))
 		case cmd.Queue:
-			report(out, api.Post(room.Event{Type: "enqueue", Name: c.Arg}))
+			if c.Arg == "" {
+				fmt.Fprintf(w, "> queue: %s\n", queueStr(st.queue()))
+				continue
+			}
+			report(w, api.Post(room.Event{Type: "enqueue", Name: c.Arg}))
 		case cmd.Skip:
-			report(out, api.Post(room.Event{Type: "skip"}))
+			report(w, api.Post(room.Event{Type: "skip"}))
 		case cmd.Invite: // L1b G4 (#86c): honest output — the visible refusal
 			// law applies to the harness too; never a silent no-op
-			if line := inv.line(); line != "" {
-				fmt.Fprintln(out, ">", line)
+			if line := st.inviteLine(); line != "" {
+				fmt.Fprintln(w, ">", line)
 			} else {
-				fmt.Fprintln(out, "> no invite address yet — waiting for the server hello")
+				fmt.Fprintln(w, "> no invite address yet — waiting for the server hello")
 			}
 		}
 	}
@@ -110,22 +153,49 @@ func report(out io.Writer, err error) {
 	}
 }
 
-// inviteStore is the headless invite holder (L1b G4): the room-event
-// goroutine writes on hello, the input loop reads for /invite.
-type inviteStore struct {
+// lockedWriter serializes concurrent writes from the stdin loop and the
+// room-event goroutine so plain io.Writers (and os.Stdout) never race or
+// interleave mid-line.
+type lockedWriter struct {
+	mu stdsync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// headlessState holds the room metadata shared between the room-event
+// goroutine and the stdin command loop (invite address + queue snapshot).
+type headlessState struct {
 	mu   stdsync.Mutex
 	main string
 	alt  string
+	q    []string
 }
 
-func (s *inviteStore) set(main, alt string) {
+func (s *headlessState) setInvite(main, alt string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.main, s.alt = main, alt
 }
 
-func (s *inviteStore) line() string {
+func (s *headlessState) inviteLine() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return inviteLine(s.main, s.alt)
+}
+
+func (s *headlessState) setQueue(q []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.q = append([]string(nil), q...)
+}
+
+func (s *headlessState) queue() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.q...)
 }

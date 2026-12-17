@@ -5,6 +5,7 @@ package sync
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"watchparty/client-go/internal/mpv"
@@ -151,6 +152,8 @@ type Player interface {
 type UiState struct {
 	Drift    float64  // follower pos - master expected, seconds
 	Pos      *float64 // local playback position (master: own, follower: own)
+	Dur      float64  // locally known media duration, seconds (0 = unknown)
+	File     string   // currently loaded file name (pairs Dur with its film)
 	Paused   bool
 	Cache    float64 // seconds of read-ahead buffered (demuxer-cache-time)
 	Volume   float64 // audio volume percent (display only)
@@ -188,11 +191,18 @@ type Engine struct {
 	Ui     chan<- UiState
 	Logf   func(format string, args ...any) // nil = discard
 
-	postOnce sync.Once  // the post worker starts with the first event
-	posts    *postQueue // the events waiting for the network (ISSUE-6)
+	postOnce sync.Once                 // the post worker starts with the first event
+	posts    *postQueue                // the events waiting for the network (ISSUE-6)
+	postsPtr atomic.Pointer[postQueue] // atomic mirror for race-free Drain/Close
 
-	tellOnce sync.Once  // the tell worker starts with the first tell (F8)
-	tells    *tellQueue // the mpv writes waiting for the player (F8)
+	tellOnce sync.Once                 // the tell worker starts with the first tell (F8)
+	tells    atomic.Pointer[tellQueue] // the mpv writes waiting for the player (F8); atomic for lock-free TellsIdle
+
+	scrubOnce sync.Once                  // the off-goroutine scrub worker starts on first user seek (A5)
+	scrubs    atomic.Pointer[scrubQueue] // coalesced latest-wins scrub settle worker
+
+	closeOnce sync.Once
+	closed    atomic.Bool
 
 	lastPos   *float64
 	lastPause bool
@@ -212,15 +222,17 @@ type Engine struct {
 	pausedBy  string    // who paused the room (the relay's nick); "" = our own action
 	snap      *snapshot // follower: latest master position heartbeat
 
-	loaded     string    // file our mpv is playing ("" = none; set on successful load)
-	loadedAt   time.Time // when mpv took the file: post-load seek posts are noise
-	behind     int       // follower: consecutive polls behind live (starvation signal)
-	autoPaused bool      // follower: WE paused the room over a stall
-	resumed    bool      // follower: a resume episode is OPEN (the cache is refilling)
-	resumeSeen bool      // follower: a resume-sized jump is still unresolved (no NEW episode until it converges)
-	resumeTil  time.Time // follower: the resume episode ends here (the honest bound)
-	mechPause  bool      // the room is paused for a MECHANICAL reason (a stall), not a human's
-	endedAt    time.Time // follower: when we last posted 'ended' for the current file
+	loaded      string    // file our mpv is playing ("" = none; set on successful load)
+	loadedAt    time.Time // when mpv took the file: post-load seek posts are noise
+	loadGen     uint64    // monotonic file-load generation: invalidates stale async loads/subs/scrubs
+	loadRetried bool      // R9: one-shot retry guard for a failed load post on the current file
+	behind      int       // follower: consecutive polls behind live (starvation signal)
+	autoPaused  bool      // follower: WE paused the room over a stall
+	resumed     bool      // follower: a resume episode is OPEN (the cache is refilling)
+	resumeSeen  bool      // follower: a resume-sized jump is still unresolved (no NEW episode until it converges)
+	resumeTil   time.Time // follower: the resume episode ends here (the honest bound)
+	mechPause   bool      // the room is paused for a MECHANICAL reason (a stall), not a human's
+	endedAt     time.Time // follower: when we last posted 'ended' for the current file
 
 	lobby *Lobby // L1: the last-watched state while the room is idle (nil = no card)
 
@@ -247,8 +259,7 @@ type Engine struct {
 	// set at enqueue, cleared when the tell worker completes it. The
 	// reconcile skips while this is set: a poll racing a pending actuation
 	// is not the true local state, whatever the clock says.
-	undo     *toggleUndo // F11 C1 (A11-F1): the latest human toggle's pre-state
-	retryTyp string      // F11 C1 r2 (master-2 design): the failed direction —
+	retryTyp string // F11 C1 r2 (master-2 design): the failed direction —
 	// the next press re-posts THIS, whatever the mirrors say
 	lastPost time.Time // last follower discrete post (grace window)
 	// postedPause is the pause state this follower posted and the room has
@@ -314,7 +325,7 @@ func (e *Engine) ResumeLobby() bool {
 		e.postDiscrete(room.Event{Type: "pause"}) // honest "> pause" log; the room hears OUR pause
 	}
 	if lob.Pos != nil {
-		e.postDiscrete(room.Event{Type: "seek", T: *lob.Pos}) // see G3 above
+		e.postDiscrete(room.Event{Type: "seek", T: *lob.Pos, File: lob.Now}) // see G3 above
 	}
 	e.startLoad(lob.Now)
 	e.adoptRoomState(lob.Pos, lob.Paused)
@@ -329,21 +340,26 @@ func (e *Engine) ResumeLobby() bool {
 // (ISSUE-6, F4). The worker keeps the order (one queue, one worker) and
 // the room's state never waits for us.
 func (e *Engine) post1(ev room.Event) error {
-	if e.Post == nil {
+	if e.Post == nil || e.closed.Load() {
 		return nil
 	}
 	e.postOnce.Do(func() {
-		e.posts = newPostQueue(e.logf)
-		go e.postLoop()
+		q := newPostQueue(e.logf)
+		e.posts = q
+		e.postsPtr.Store(q)
+		if e.closed.Load() {
+			q.close()
+		}
+		go e.postLoop(q)
 	})
-	e.posts.push(ev)
+	e.postsPtr.Load().push(ev)
 	return nil
 }
 
 // postLoop is the post worker: it owns the network for the engine.
-func (e *Engine) postLoop() {
+func (e *Engine) postLoop(q *postQueue) {
 	for {
-		ev, ok := e.posts.pop()
+		ev, ok := q.pop()
 		if !ok {
 			return
 		}
@@ -351,14 +367,13 @@ func (e *Engine) postLoop() {
 			e.logf("post: %s", err)
 			e.onPostFailed(ev, err)
 		} else if ev.Type == "pause" || ev.Type == "play" {
-			// F11 C1: the toggle landed — its retry stamp is spent
+			// F11 C1 / P1: any pause or play that reached the room supersedes
+			// an earlier failed toggle's retry stamp (even opposite direction).
 			e.mu.Lock()
-			if e.retryTyp == ev.Type {
-				e.retryTyp = ""
-			}
+			e.retryTyp = ""
 			e.mu.Unlock()
 		}
-		e.posts.done()
+		q.done()
 	}
 }
 
@@ -368,6 +383,25 @@ func (e *Engine) postLoop() {
 // never pauses the room: it would stay behind forever while the room
 // plays on (W3).
 func (e *Engine) onPostFailed(ev room.Event, postErr error) {
+	if ev.Type == "load" {
+		// R9: a transient POST failure right after Play() would leave local
+		// playback on the new film while the server stays on the old one.
+		// Retry once if this file is still loaded; bounded by loadRetried
+		// (reset on file change) so an outage never loops infinitely.
+		e.mu.Lock()
+		retry := ev.Name != "" && e.loaded == ev.Name && !e.loadRetried
+		if retry {
+			e.loadRetried = true
+			e.post1(room.Event{Type: "load", Name: ev.Name})
+		}
+		e.mu.Unlock()
+		if retry {
+			e.logf("room: load %s failed (%v) — retrying once", ev.Name, postErr)
+		} else {
+			e.logf("room: load %s never reached the room (%v)", ev.Name, postErr)
+		}
+		return
+	}
 	if (ev.Type == "pause" || ev.Type == "play") && !ev.Mechanical {
 		// F11 C1 (A11-F1, master-2's design): STAMP the failed direction —
 		// the next press re-posts exactly that, whatever any mirror says.
@@ -408,15 +442,21 @@ func (e *Engine) onPostFailed(ev room.Event, postErr error) {
 // events, the oldest PENDING item dies — loudly, since F10 (A10 W2-02):
 // a silently lost pause/load is a room state the human never hears about.
 type postQueue struct {
-	mu    sync.Mutex
-	items []room.Event
-	busy  bool // a post is in flight
-	sig   chan struct{}
-	logf  func(format string, a ...any) // the engine's system pane (F10/W2-02)
+	mu      sync.Mutex
+	items   []room.Event
+	busy    bool // a post is in flight
+	closed  bool
+	sig     chan struct{}
+	closeCh chan struct{}
+	logf    func(format string, a ...any) // the engine's system pane (F10/W2-02)
 }
 
 func newPostQueue(logf func(format string, a ...any)) *postQueue {
-	return &postQueue{sig: make(chan struct{}, 1), logf: logf}
+	return &postQueue{
+		sig:     make(chan struct{}, 1),
+		closeCh: make(chan struct{}),
+		logf:    logf,
+	}
 }
 
 // push appends an event and wakes the worker.
@@ -430,6 +470,10 @@ func newPostQueue(logf func(format string, a ...any)) *postQueue {
 func (q *postQueue) push(ev room.Event) {
 	var dropNote string
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
 	if ev.Type == "position" {
 		// F6-A3: the heartbeat flood collapses to the LATEST position,
 		// landed at the tail (after the discrete events, which keep their
@@ -456,7 +500,7 @@ func (q *postQueue) push(ev room.Event) {
 	// e.mu through OnMpvEvent→postDiscrete→push while the write blocked.
 	// Drops are bounded (≤1 per push), so the detached goroutines are too.
 	if dropNote != "" && q.logf != nil {
-		go q.logf(dropNote)
+		go q.logf("%s", dropNote)
 	}
 	select {
 	case q.sig <- struct{}{}:
@@ -464,10 +508,14 @@ func (q *postQueue) push(ev room.Event) {
 	}
 }
 
-// pop takes the next event, waiting for one to arrive.
+// pop takes the next event, waiting for one to arrive or the queue to close.
 func (q *postQueue) pop() (room.Event, bool) {
 	for {
 		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return room.Event{}, false
+		}
 		if len(q.items) > 0 {
 			ev := q.items[0]
 			q.items = q.items[1:]
@@ -476,8 +524,21 @@ func (q *postQueue) pop() (room.Event, bool) {
 			return ev, true
 		}
 		q.mu.Unlock()
-		<-q.sig
+		select {
+		case <-q.sig:
+		case <-q.closeCh:
+			return room.Event{}, false
+		}
 	}
+}
+
+func (q *postQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.closeCh)
+	}
+	q.mu.Unlock()
 }
 
 // done marks the in-flight post as finished.
@@ -510,23 +571,38 @@ func (q *postQueue) pending() int {
 // queue drained; a lost event is logged — the human must know that the
 // last action did not reach the room (the master ruling: DRAIN).
 func (e *Engine) Drain(timeout time.Duration) bool {
-	// the Once gives the happens-before: the queue is created (and the
-	// worker started) exactly once, whoever gets here first
-	e.postOnce.Do(func() {
-		e.posts = newPostQueue(e.logf)
-		go e.postLoop()
-	})
+	q := e.postsPtr.Load()
+	if q == nil {
+		return true
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if e.posts.idle() {
+		if q.idle() {
 			return true
 		}
 		if time.Now().After(deadline) {
-			e.logf("post: %d event(s) lost — the room did not answer", e.posts.pending())
+			e.logf("post: %d event(s) lost — the room did not answer", q.pending())
 			return false
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// Close shuts down the engine's internal worker goroutines (postLoop,
+// tellLoop, scrubLoop). Safe to call multiple times or never.
+func (e *Engine) Close() {
+	e.closeOnce.Do(func() {
+		e.closed.Store(true)
+		if q := e.postsPtr.Load(); q != nil {
+			q.close()
+		}
+		if q := e.tells.Load(); q != nil {
+			q.close()
+		}
+		if q := e.scrubs.Load(); q != nil {
+			q.close()
+		}
+	})
 }
 
 // tellKind splits the mpv tells into the two F8 classes:
@@ -604,17 +680,28 @@ type tellQueue struct {
 	mu      sync.Mutex
 	items   []tell
 	sig     chan struct{}
-	busy    bool      // a tell is executing (the writer owns the pipe for it)
+	closeCh chan struct{}
+	busy    bool // a tell is executing (the writer owns the pipe for it)
+	closed  bool
 	lastLog time.Time // last drop-log emission (rate limit)
 }
 
-func newTellQueue() *tellQueue { return &tellQueue{sig: make(chan struct{}, 1)} }
+func newTellQueue() *tellQueue {
+	return &tellQueue{
+		sig:     make(chan struct{}, 1),
+		closeCh: make(chan struct{}),
+	}
+}
 
 // push enqueues one tell. Returns true when a drop should be logged now
 // (rate-limited inside: the caller's logf stays off the hot path).
 func (q *tellQueue) push(t tell) bool {
 	logDrop := false
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return false
+	}
 	switch t.kind {
 	case tellPause, tellSeek, tellSpeed, tellSubAttachAll:
 		// coalesce-to-latest, landed at the tail: the newest of the kind
@@ -683,21 +770,38 @@ func (q *tellQueue) dropOldestPersonalLocked() {
 	}
 }
 
-// pop takes the next tell, waiting for one to arrive. The busy flag is
-// set for the execution window so idle() is a true drain signal.
-func (q *tellQueue) pop() tell {
+// pop takes the next tell, waiting for one to arrive or the queue to close.
+// The busy flag is set for the execution window so idle() is a true drain signal.
+func (q *tellQueue) pop() (tell, bool) {
 	for {
 		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return tell{}, false
+		}
 		if len(q.items) > 0 {
 			t := q.items[0]
 			q.items = q.items[1:]
 			q.busy = true
 			q.mu.Unlock()
-			return t
+			return t, true
 		}
 		q.mu.Unlock()
-		<-q.sig
+		select {
+		case <-q.sig:
+		case <-q.closeCh:
+			return tell{}, false
+		}
 	}
+}
+
+func (q *tellQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.closeCh)
+	}
+	q.mu.Unlock()
 }
 
 // done marks the in-flight tell as finished.
@@ -720,11 +824,18 @@ func (q *tellQueue) idle() bool {
 // dispatcher fans SSE out, the poll tick self-heals — none of them may
 // hold e.mu across a write (the F8 law). Safe from any goroutine.
 func (e *Engine) tell(t tell) {
+	if e.closed.Load() {
+		return
+	}
 	e.tellOnce.Do(func() {
-		e.tells = newTellQueue()
-		go e.tellLoop()
+		q := newTellQueue()
+		e.tells.Store(q)
+		if e.closed.Load() {
+			q.close()
+		}
+		go e.tellLoop(q)
 	})
-	if e.tells.push(t) {
+	if e.tells.Load().push(t) {
 		e.logf("mpv: %s tell dropped — the player stopped reading (personal, next keypress wins)", t.kind)
 	}
 }
@@ -732,10 +843,14 @@ func (e *Engine) tell(t tell) {
 // tellLoop is the single writer: it owns the pipe outside the engine lock
 // and the UI thread. A wedged write costs the worker its 2s deadline
 // (player.go writeLocked), never a keypress or the room.
-func (e *Engine) tellLoop() {
+func (e *Engine) tellLoop(q *tellQueue) {
 	for {
-		e.execTell(e.tells.pop())
-		e.tells.done()
+		t, ok := q.pop()
+		if !ok {
+			return
+		}
+		e.execTell(q, t)
+		q.done()
 	}
 }
 
@@ -744,13 +859,179 @@ func (e *Engine) tellLoop() {
 // tick must never wait on the writer (the F8 law); the UI thread in
 // particular never touches this.
 func (e *Engine) TellsIdle() bool {
-	if e.tells == nil {
+	q := e.tells.Load()
+	if q == nil {
 		return true
 	}
-	return e.tells.idle()
+	return q.idle()
 }
 
-func (e *Engine) execTell(t tell) {
+type scrubReq struct {
+	master  bool
+	hasSnap bool
+	gen     uint64
+}
+
+// scrubQueue coalesces pushed mpv "seek" events onto a single off-goroutine
+// worker (A5): OnMpvEvent returns immediately so seek storms never delay or
+// drop space-bar pause events on player.Events(), and rapid scrubs coalesce
+// to the latest request without spawning unbounded goroutines.
+type scrubQueue struct {
+	mu      sync.Mutex
+	pending *scrubReq
+	busy    bool
+	closed  bool
+	sig     chan struct{}
+	closeCh chan struct{}
+}
+
+func newScrubQueue() *scrubQueue {
+	return &scrubQueue{
+		sig:     make(chan struct{}, 1),
+		closeCh: make(chan struct{}),
+	}
+}
+
+func (q *scrubQueue) push(req scrubReq) {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	r := req
+	q.pending = &r
+	q.mu.Unlock()
+	select {
+	case q.sig <- struct{}{}:
+	default:
+	}
+}
+
+func (q *scrubQueue) pop() (scrubReq, bool) {
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return scrubReq{}, false
+		}
+		if q.pending != nil {
+			r := *q.pending
+			q.pending = nil
+			q.busy = true
+			q.mu.Unlock()
+			return r, true
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.sig:
+		case <-q.closeCh:
+			return scrubReq{}, false
+		}
+	}
+}
+
+func (q *scrubQueue) takePending() (scrubReq, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.pending == nil {
+		return scrubReq{}, false
+	}
+	r := *q.pending
+	q.pending = nil
+	return r, true
+}
+
+func (q *scrubQueue) done() {
+	q.mu.Lock()
+	q.busy = false
+	q.mu.Unlock()
+}
+
+func (q *scrubQueue) idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.pending == nil && !q.busy
+}
+
+func (q *scrubQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.closeCh)
+	}
+	q.mu.Unlock()
+}
+
+func (e *Engine) enqueueScrub(req scrubReq) {
+	if e.closed.Load() {
+		return
+	}
+	e.scrubOnce.Do(func() {
+		q := newScrubQueue()
+		e.scrubs.Store(q)
+		if e.closed.Load() {
+			q.close()
+		}
+		go e.scrubLoop(q)
+	})
+	e.scrubs.Load().push(req)
+}
+
+func (e *Engine) scrubLoop(q *scrubQueue) {
+	for {
+		req, ok := q.pop()
+		if !ok {
+			return
+		}
+		// Coalesce/debounce during seekSettle: rapid seek storms absorb into
+		// the latest request and reset the settle window so exactly one seek
+		// posts once mpv settles on the final target.
+		timer := time.NewTimer(seekSettle)
+		for {
+			select {
+			case <-timer.C:
+				// P1-E: if a newer scrub arrived concurrently with timer.C,
+				// absorb it and re-arm the settle window (strictly latest-wins).
+				if newer, ok := q.takePending(); ok {
+					req = newer
+					timer.Reset(seekSettle)
+					continue
+				}
+				goto settled
+			case <-q.sig:
+				if newer, ok := q.takePending(); ok {
+					req = newer
+				}
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(seekSettle)
+			case <-q.closeCh:
+				timer.Stop()
+				q.done()
+				return
+			}
+		}
+	settled:
+		e.postScrub(req)
+		q.done()
+	}
+}
+
+// ScrubIdle reports that no user scrub settle is queued or executing.
+// Test sync point only (mirrors TellsIdle).
+func (e *Engine) ScrubIdle() bool {
+	q := e.scrubs.Load()
+	if q == nil {
+		return true
+	}
+	return q.idle()
+}
+
+func (e *Engine) execTell(q *tellQueue, t tell) {
 	var err error
 	switch t.kind {
 	case tellPause:
@@ -809,7 +1090,7 @@ func (e *Engine) execTell(t tell) {
 		// Only a PAUSE completion recomputes (condition d): a seek/volume
 		// completion says nothing about pause actuations.
 		e.mu.Lock()
-		e.actuatePending = e.tells.hasKind(tellPause)
+		e.actuatePending = q.hasKind(tellPause)
 		e.mu.Unlock()
 	}
 }
@@ -859,17 +1140,8 @@ func (e *Engine) seekTo(t float64) {
 	e.tell(tell{kind: tellSeek, f: t})
 }
 
-// setSpeed applies a tempo nudge once per distinct value; repeated ticks
-// with the same drift stay silent on the IPC. Goroutine-safe: the F6-A1
-// continuation calls it with NO engine lock held (the CI race detector
-// caught the unsynchronized engine fields).
-func (e *Engine) setSpeed(f float64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.setSpeedLocked(f)
-}
-
-// setSpeedLocked is setSpeed for callers that already hold e.mu.
+// setSpeedLocked applies a tempo nudge once per distinct value; repeated ticks
+// with the same drift stay silent on the IPC. Caller holds e.mu.
 func (e *Engine) setSpeedLocked(f float64) {
 	if e.speedSet && f == e.lastSpeed {
 		return
@@ -894,6 +1166,24 @@ func (e *Engine) OnRoom(ev room.Event) {
 func (e *Engine) onRoomLocked(ev room.Event) {
 	switch ev.Type {
 	case "position":
+		// R3/A4 + N1: a heartbeat stamped for a different file outside the lobby
+		// (e.g. a demoted second master still on film A, or loaded=="" after a
+		// failed startLoad) must NEVER overwrite e.snap with another film's
+		// timestamps. For a follower (!e.Master), adopt the room's film once via
+		// startLoad + adoptRoomState — EXCEPT within followerGrace of a local
+		// load (Play/OwnLoad/load), where an in-flight master heartbeat for the
+		// previous file must not flash the follower back while our load is still
+		// reaching the server/master. An active master ignores mismatched heartbeats.
+		if e.lobby == nil && ev.File != "" && ev.File != e.loaded {
+			if !e.Master && (e.loaded == "" || e.loadedAt.IsZero() || e.Clock.Since(e.loadedAt) > followerGrace) {
+				if e.startLoad(ev.File) {
+					t := ev.T
+					e.adoptRoomState(&t, ev.P)
+					e.lastPause = ev.P
+				}
+			}
+			return
+		}
 		now := e.Clock.Now()
 		e.snap = &snapshot{t: ev.T, paused: ev.P, at: now, beat: now}
 		// L1b F1 (#86c): a heartbeat while a lobby exists IS the "room went
@@ -988,6 +1278,13 @@ func (e *Engine) onRoomLocked(ev room.Event) {
 			e.startLoad(ev.Name)
 		}
 	case "pause":
+		if e.lobby != nil {
+			// A live peer is actively driving playback: invalidate the stale
+			// idle-room lobby snapshot so ResumeLobby cannot rewind/clobber it.
+			e.lobby = nil
+			e.emitUi(mpv.State{Idle: true}, 0)
+		}
+		e.autoPaused = false // P1: a remote pause supersedes our own in-flight stall pause
 		e.setPause(true)
 		e.retryTyp = ""      // F11 C1: the room's pause supersedes a failed post's stamp
 		e.lastPause = true   // master dedup stays consistent with reality
@@ -1008,6 +1305,11 @@ func (e *Engine) onRoomLocked(ev room.Event) {
 			e.snap.paused = true // discrete events are room truth; don't wait for the next heartbeat
 		}
 	case "play":
+		if e.lobby != nil {
+			// A live peer resumed playback: clear the stale lobby card.
+			e.lobby = nil
+			e.emitUi(mpv.State{Idle: true}, 0)
+		}
 		e.autoPaused = false // the room resumed: our stall-pause (if any) is spent
 		e.behind = 0         // fresh stall window: resume-into-dry-cache must not re-pause instantly
 		e.mechPause = false  // the room plays again: no mechanical pause any more
@@ -1028,6 +1330,11 @@ func (e *Engine) onRoomLocked(ev room.Event) {
 			e.snap.at = e.Clock.Now()
 		}
 	case "seek":
+		if e.lobby != nil {
+			// A live peer scrubbed playback: clear the stale lobby card.
+			e.lobby = nil
+			e.emitUi(mpv.State{Idle: true}, 0)
+		}
 		// L1b G1 (#86c): a seek the file cannot act on yet — still loading,
 		// no duration to clamp/apply against — PARKS in pendingPos and rides
 		// the existing flush when the duration arrives, instead of firing a
@@ -1035,16 +1342,35 @@ func (e *Engine) onRoomLocked(ev room.Event) {
 		// handoff seek). The park dies with the next startLoad's clean-slate
 		// clear: a stale seek must not hijack a later pick. A LIVE file
 		// (duration known) acts immediately, unchanged — the F8 settle seam.
+		t := ev.T
+		if t < 0 {
+			t = 0
+		}
+		if e.dur > 0 && t > e.dur-1 {
+			t = max(0, e.dur-1)
+		}
 		if e.dur == 0 {
-			p := ev.T
-			// the park carries the ROOM's pause truth (lastPause) and keeps
-			// tracking it (the pause/play cases below flip the pending flag):
-			// the flush must neither wipe a pause the peer actuated (L1-9) nor
-			// resurrect one the room dropped before the flush (#86c addendum)
-			e.pendingPos, e.pendingPause = &p, e.lastPause
+			// Guard against idle lobby: never park a position for a file
+			// that was never loaded.
+			if e.loaded != "" {
+				p := t
+				// the park carries the ROOM's pause truth (lastPause) and keeps
+				// tracking it (the pause/play cases below flip the pending flag):
+				// the flush must neither wipe a pause the peer actuated (L1-9) nor
+				// resurrect one the room dropped before the flush (#86c addendum)
+				e.pendingPos, e.pendingPause = &p, e.lastPause
+			}
 		} else {
-			e.seekTo(ev.T)
+			e.seekTo(t)
 			e.lastPos = nil // the applied seek moved us: the scrub baseline is stale
+			if e.snap != nil {
+				// Discrete seek is room truth (mirroring pause/play above):
+				// re-anchor snap so followerTick does not diff against the
+				// pre-seek position before the next 2s heartbeat arrives.
+				// snap.beat stays unchanged so master staleness stays honest.
+				e.snap.t = t
+				e.snap.at = e.Clock.Now()
+			}
 		}
 	case "chat":
 		// chat OSD over the video (client.py parity: 3s show-text) — F8: a
@@ -1090,6 +1416,13 @@ func lobbyIdle(roster []string) bool {
 // e.mu. pos may be nil (the room carries no position); paused is the
 // room's pause flag.
 func (e *Engine) adoptRoomState(pos *float64, paused bool) {
+	// F11 C1 / P1: adopting room truth supersedes any prior failed toggle's
+	// retry stamp regardless of whether the room is paused or playing.
+	e.retryTyp = ""
+	if !paused {
+		e.mechPause = false
+		e.pausedBy = ""
+	}
 	// Server may carry an age-adjusted media position + paused flag
 	// from the room's live snapshot (set after every position relay,
 	// cleared by load/ended/skip). When present, snap now and seek
@@ -1115,7 +1448,6 @@ func (e *Engine) adoptRoomState(pos *float64, paused bool) {
 		}
 		if paused {
 			e.setPause(true)
-			e.retryTyp = "" // F11 C1: the room's adoption supersedes a failed post's stamp
 			e.pausedBy = "" // the snapshot names no actor: honest empty
 		}
 	} else if paused {
@@ -1125,7 +1457,6 @@ func (e *Engine) adoptRoomState(pos *float64, paused bool) {
 		// own actuation; postedPause mirrors the adopted state — the
 		// room already knows it, so nothing is posted.
 		e.setPause(true)
-		e.retryTyp = "" // F11 C1: the room's adoption supersedes a failed post's stamp
 		e.localPause = true
 		p := true
 		e.postedPause = &p
@@ -1133,27 +1464,27 @@ func (e *Engine) adoptRoomState(pos *float64, paused bool) {
 	}
 }
 
-// startLoad is the lock-held half of a file change (F6-A1): the
-// bookkeeping and the loadfile tell — the ONLY blocking call allowed here
-// (a bounded tell). The wait for the file to go live and the subtitle
-// attach continue OFF the lock (continueLoad), so a wedged mpv cannot
-// freeze the TUI for the whole load chain anymore (~25-35s before).
-func (e *Engine) startLoad(name string) {
-	// caller holds e.mu
-	e.lobby = nil // L1 §4 choke point: any load (own resume, own picker play, received load, live hello) clears the card
+// resetForFileLocked resets all per-file engine state when switching to name.
+// Shared by startLoad, OwnLoad, and Play so every load path obeys the same
+// invariants (F11 C2 play-on-load, L1 lobby clear, clean resume/stall/retry/
+// speed/subs/actor state). Caller holds e.mu.
+func (e *Engine) resetForFileLocked(name string) {
+	e.lobby = nil // L1 §4 choke point: any load clears the card
 	e.behind, e.autoPaused = 0, false
-	e.resumed = false            // a new file: the next jump is a new resume
-	e.resumeSeen = false         // a new file: no unresolved jump
-	e.resumeTil = time.Time{}    // the resume episode must not outlive the file
-	e.endedAt = time.Time{}      // the 'ended' post belongs to the old file
-	e.mechPause = false          // the room plays a new file: no mechanical pause
-	e.wasActive = false          // the new file gets its own EOF: the old one is over
-	e.logf("> playing %s", name) // client.py Player.load parity (harness key)
+	e.resumed = false         // a new file: the next jump is a new resume
+	e.resumeSeen = false      // a new file: no unresolved jump
+	e.resumeTil = time.Time{} // the resume episode must not outlive the file
+	e.endedAt = time.Time{}   // the 'ended' post belongs to the old file
+	e.mechPause = false       // the room plays a new file: no mechanical pause
+	e.pausedBy = ""           // old film's pause actor is history
+	e.wasActive = false       // the new file gets its own EOF: the old one is over
 	// F6-A1: claimed SPECULATIVELY — the settle window must not let a hello
 	// reload the very file mpv is already taking (OwnLoad parity). If the
 	// load never goes live, the next load/hello re-syncs (logged there).
 	e.loaded = name
 	e.loadedAt = e.Clock.Now()
+	e.loadGen++
+	e.loadRetried = false
 	e.lastPos = nil // a new file starts at the head: the old scrub baseline is stale
 	e.dur = 0       // the new file's duration is unknown until mpv reports it
 	// F1: a new file owns a new attach claim (the old one's verdict would
@@ -1161,6 +1492,7 @@ func (e *Engine) startLoad(name string) {
 	// is still running and the lane stays busy until it finishes.
 	e.subsFor, e.subsDone, e.subsAttempts = "", false, 0
 	e.subsLastTry = time.Time{}
+	e.subsLastLog = time.Time{}
 	// the old snapshot describes the PREVIOUS file: keeping it would make
 	// the follower chase a position that does not exist in this one (and
 	// the room could be paused for a "stall" that is just the new head)
@@ -1169,14 +1501,30 @@ func (e *Engine) startLoad(name string) {
 	e.pendingPause = false // L1b G1: a stale parked pause must not tint a later seek park's flush
 	e.heldPause = nil      // a new file's window starts clean: the old claim is stale
 	// F11 C2 (A11-F2): a new file PLAYS — the server's S5 already reset the
-	// room's pause, and v1.9.2 carried the old film's local pause into the
-	// new file until the self-heal's grace expired (~4-6s frozen). Reset the
-	// mirror and actuate play LOCALLY: never a post (dual control — the
-	// room never hears about it, master-2's ruling).
+	// room's pause, and carrying the old film's pause (localPause/lastPause)
+	// into the new file either froze followers or made a paused master
+	// re-pause the room on its first heartbeat. Reset mirrors and actuate
+	// play + 1x speed locally: never a post.
 	e.localPause = false
-	e.setPause(false)
-	// the old film's retry stamp refers to a state that is gone
-	e.retryTyp = ""
+	e.lastPause = false
+	e.postedPause = nil
+	e.retryTyp = "" // the old film's retry stamp refers to a state that is gone
+	if e.Player != nil {
+		e.setPause(false)
+		e.setSpeedLocked(1)
+	}
+}
+
+// startLoad is the lock-held half of a file change (F6-A1): the
+// bookkeeping and the loadfile tell — the ONLY blocking call allowed here
+// (a bounded tell). The wait for the file to go live and the subtitle
+// attach continue OFF the lock (continueLoad), so a wedged mpv cannot
+// freeze the TUI for the whole load chain anymore (~25-35s before).
+func (e *Engine) startLoad(name string) bool {
+	// caller holds e.mu
+	e.resetForFileLocked(name)
+	gen := e.loadGen
+	e.logf("> playing %s", name) // client.py Player.load parity (harness key)
 	if _, err := e.Player.StartLoad(name); err != nil {
 		e.logf("mpv: %s", err)
 		// F10 C3 (A10 W2-05): the claim above was SPECULATIVE — a failed
@@ -1184,24 +1532,61 @@ func (e *Engine) startLoad(name string) {
 		// (ev.Now != e.loaded stays false) and the promised heal is dead.
 		e.loaded = ""
 		e.loadedAt = time.Time{}
-		return
+		return false
 	}
-	go e.continueLoad(name, e.Clock.Now().Add(loadSettle))
+	go e.continueLoad(name, gen, time.Now().Add(loadSettle))
+	return true
+}
+
+// Play loads name locally and announces it to the room via the engine's
+// postQueue (covered by Drain). Holds e.mu across StartLoad + resetForFileLocked
+// (matching startLoad) so no concurrent OnMpvp tick can pair the old e.loaded
+// with the new file's sample; if StartLoad fails, no engine state is mutated
+// and nothing is posted to the room.
+func (e *Engine) Play(name string) error {
+	e.mu.Lock()
+	if e.Player == nil {
+		e.mu.Unlock()
+		return fmt.Errorf("no player")
+	}
+	if _, err := e.Player.StartLoad(name); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	e.resetForFileLocked(name)
+	gen := e.loadGen
+	e.logf("> playing %s", name)
+	e.post1(room.Event{Type: "load", Name: name})
+	e.emitUi(mpv.State{Idle: true}, 0)
+	e.mu.Unlock()
+	go e.continueLoad(name, gen, time.Now().Add(loadSettle))
+	return nil
 }
 
 // continueLoad is the off-lock half of a file change (F6-A1): wait until
 // the file is live behind a GUARANTEED signal (WaitLive's own re-poll —
 // the mpv events channel DROPS under stall, so it can never be the
-// trigger), then clear the tempo nudge and attach the subtitles. No e.mu is
-// held here.
-func (e *Engine) continueLoad(name string, deadline time.Time) {
+// trigger), then attach the subtitles if this load generation is still current.
+// No e.mu is held across WaitLive.
+func (e *Engine) continueLoad(name string, gen uint64, deadline time.Time) {
 	if !e.Player.WaitLive(name, deadline) {
+		e.mu.Lock()
+		stale := e.loadGen != gen || e.loaded != name
+		e.mu.Unlock()
+		if stale {
+			return
+		}
 		// F1: the honest line — the film is not subtitle-less FOREVER: the
 		// poll backstop attaches the sidecar as soon as the file goes live.
 		e.logf("mpv: load did not go live within %s: %s — subtitles attach when it does", loadSettle, name)
 		return
 	}
-	e.setSpeed(1) // new file: clear any tempo nudge from the previous one (no lock held here)
+	e.mu.Lock()
+	stale := e.loadGen != gen || e.loaded != name
+	e.mu.Unlock()
+	if stale {
+		return // another load superseded this one while WaitLive was waiting
+	}
 	// F1: the attach rides the SAME claim and the SAME lane as the poll
 	// backstop — one file, one attach (mpv's sub-add is not idempotent: a
 	// second add would leave a DUPLICATE track).
@@ -1243,8 +1628,9 @@ func (e *Engine) issueSubAttach(name string) {
 		return
 	}
 	attempt := e.subsAttempts
+	gen := e.loadGen
 	e.mu.Unlock()
-	go e.runSubAttach(name, attempt)
+	go e.runSubAttach(name, gen, attempt)
 }
 
 // claimSubAttach takes the attach claim for name. The caller holds e.mu.
@@ -1280,15 +1666,16 @@ func (e *Engine) claimSubAttach(name string) bool {
 // failure the claim is released (the next poll retries) and the failure is
 // VISIBLE (the F9 law — a silent no-subtitle is the defect this round
 // closes); on success the claim is marked done.
-func (e *Engine) runSubAttach(name string, attempt int) {
+func (e *Engine) runSubAttach(name string, gen uint64, attempt int) {
 	// The deadline is a WALL-clock bound, never the engine clock (a fake
 	// clock would freeze it in the past): the GATING around the attempt is
 	// what the pins drive, the deadline only bounds the I/O.
 	err := e.Player.AttachSubs(name, time.Now().Add(subsAttachBudget))
 	e.mu.Lock()
 	e.subsBusy = false
-	if e.subsFor != name {
-		// the file changed under us: the verdict belongs to a film we left
+	if e.loadGen != gen || e.subsFor != name {
+		// the file changed under us (including A -> B -> A): the verdict
+		// belongs to a load generation we left
 		e.mu.Unlock()
 		return
 	}
@@ -1314,24 +1701,12 @@ func (e *Engine) runSubAttach(name string, attempt int) {
 // OwnLoad records a file the local user started outside the room-event
 // path (TUI/headless /play drive mpv directly): without it, a later hello
 // would reload the very file mpv is already playing (F3, master half).
+// Shares resetForFileLocked with startLoad/Play so all per-file invariants
+// (including local unpause and speed reset) stay identical.
 func (e *Engine) OwnLoad(name string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.lobby = nil // L1 §4: the picker's own play clears the card too (OwnLoad bypasses startLoad)
-	e.loaded = name
-	e.loadedAt = e.Clock.Now()
-	// F1: the picker's own play owns a new attach claim (the poll hook
-	// attaches the sidecar for this file).
-	e.subsFor, e.subsDone, e.subsAttempts = "", false, 0
-	e.subsLastTry = time.Time{}
-	e.behind, e.autoPaused = 0, false
-	e.wasActive = false // same as load(): the new file owns the next EOF
-	e.lastPos = nil     // same as load(): the position jumped, the baseline is stale
-	e.dur = 0           // same as load(): the new duration is unknown yet
-	e.endedAt = time.Time{}
-	e.snap = nil // same as load(): the old snapshot belongs to the old file
-	e.pendingPos = nil
-	e.pendingPause = false // L1b G1: same as load(): no stale parked pause
+	e.resetForFileLocked(name)
 }
 
 // applySnapshot anchors the room's live position, clamped to the file we
@@ -1341,9 +1716,10 @@ func (e *Engine) OwnLoad(name string) {
 // poll sample at the pendingPos flush, the last sample on the hello path.
 // F8: the pre-F8 wiring read Pos() twice UNDER e.mu here (~10s of wedged
 // IPC on join/reconnect, A8 master-2); nil means unknown → always seek.
-func (e *Engine) applySnapshot(pos float64, paused bool, localPos *float64) {
+// Returns true when a corrective seek was queued.
+func (e *Engine) applySnapshot(pos float64, paused bool, localPos *float64) bool {
 	if e.dur > 0 && pos > e.dur-1 {
-		pos = e.dur - 1
+		pos = max(0, e.dur-1)
 	}
 	now := e.Clock.Now()
 	e.snap = &snapshot{t: pos, paused: paused, at: now, beat: now}
@@ -1365,26 +1741,17 @@ func (e *Engine) applySnapshot(pos float64, paused bool, localPos *float64) {
 	// local position: seek (the old !ok branch did the same).
 	if localPos == nil || abs(*localPos-pos) > Tolerance {
 		e.seekTo(pos)
+		if e.Master {
+			e.lastPos = nil // applied snapshot moved us: next poll is not a user scrub
+		}
+		return true
 	}
+	return false
 }
 
 // PauseToggle is the TUI hotkey equivalent of a space-bar press in the
 // mpv window: apply locally AND post — the server never echoes a poster's
 // own event back, so posting alone would leave this player unsynced.
-// toggleUndo is the pre-toggle snapshot of every local mirror a human
-// PauseToggle touches (F11 C1 / A11-F1): onPostFailed restores ALL of them
-// and actuates the player back to the room's truth, so the OSD-invited
-// retry posts the SAME direction the user intended. snap.paused's pre-value
-// is the room's truth (the room never applied our failed post).
-type toggleUndo struct {
-	localPause bool
-	postPause  *bool
-	lastPost   time.Time
-	lastPause  bool
-	snapPaused *bool  // nil = there was no snapshot at toggle time
-	typ        string // the wire type the toggle posted ("pause" | "play")
-}
-
 func (e *Engine) PauseToggle() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1396,8 +1763,21 @@ func (e *Engine) PauseToggle() {
 		// (the mirrors describe a room that never applied the failed post).
 		// Consumed here; a failure re-stamps it (the "try again" invitation
 		// is deliberate: every press while the stamp lives re-posts it).
+		// P1: update the active mirrors consistently so masterTick / subsequent
+		// toggles never observe a stale pre-retry mirror and double-post.
 		want = e.retryTyp == "pause"
 		e.retryTyp = ""
+		if e.Master {
+			e.lastPause = want
+		} else if e.snap == nil {
+			e.localPause = want
+			p := want
+			e.postedPause = &p
+		} else {
+			e.snap.paused = want
+			p := want
+			e.postedPause = &p
+		}
 	} else if e.Master {
 		want = !e.lastPause
 		e.lastPause = want
@@ -1460,7 +1840,7 @@ func (e *Engine) SeekBy(dt float64) bool {
 	t := max(0, *e.polledPos+dt)
 	e.seekTo(t)
 	e.lastPost = e.Clock.Now()
-	e.postDiscrete(room.Event{Type: "seek", T: t})
+	e.postDiscrete(room.Event{Type: "seek", T: t, File: e.loaded})
 	if e.Master {
 		e.lastPos = nil // scrub-check restarts fresh (no double post)
 	}
@@ -1477,7 +1857,7 @@ func (e *Engine) SeekTo(t float64) {
 	t = max(0, t)
 	e.seekTo(t)
 	e.lastPost = e.Clock.Now()
-	e.postDiscrete(room.Event{Type: "seek", T: t})
+	e.postDiscrete(room.Event{Type: "seek", T: t, File: e.loaded})
 	if e.Master {
 		e.lastPos = nil // scrub-check restarts fresh (no double post)
 	}
@@ -1620,7 +2000,6 @@ func (e *Engine) OnMpvp(s mpv.State) {
 			e.postFollowerPauseLocked(held)
 		}
 	}
-	e.muted = s.Muted // the mute log names the state we expect (F5)
 	// EOF transition (either role): at idle mpv keeps pause=false and drops
 	// time-pos, so without this the UI sits on a stale ▶ forever. Ended
 	// reads as paused until the next load.
@@ -1628,7 +2007,7 @@ func (e *Engine) OnMpvp(s mpv.State) {
 		e.wasActive = false
 		e.emitUi(mpv.State{Pause: true, Muted: s.Muted}, 0)
 		if e.Master {
-			e.post1(room.Event{Type: "ended"}) // server auto-advances the queue
+			e.post1(room.Event{Type: "ended", File: e.loaded}) // server auto-advances the queue
 		}
 	} else if !s.Idle && s.Pos != nil {
 		e.wasActive = true
@@ -1644,18 +2023,27 @@ func (e *Engine) OnMpvp(s mpv.State) {
 	if !e.Master && s.Idle && e.loaded != "" && e.snap != nil && e.Clock.Since(e.snap.beat) > staleAge {
 		if e.endedAt.IsZero() || e.Clock.Since(e.endedAt) >= time.Duration(endedRetry)*PollSecs*time.Second {
 			e.endedAt = e.Clock.Now()
-			e.post1(room.Event{Type: "ended"})
+			e.post1(room.Event{Type: "ended", File: e.loaded})
 		}
 	}
 	// F1: the hello position waited for the duration — now it can be
 	// clamped and applied.
+	var seekedFromPending bool
 	if e.pendingPos != nil && e.dur > 0 {
 		pos := *e.pendingPos
 		e.pendingPos = nil
 		// F8: the poll sample IS the freshest local position — no Pos() round trip
-		e.applySnapshot(pos, e.pendingPause, s.Pos)
+		seekedFromPending = e.applySnapshot(pos, e.pendingPause, s.Pos)
 	}
 	if e.Master {
+		if seekedFromPending {
+			// A pendingPos seek was just queued onto tellLoop; s.Pos is still
+			// pre-seek (~0s). Skip posting a heartbeat this tick so we do not
+			// overwrite server state.pos with ~0s and yank followers back.
+			e.lastPos = nil
+			e.emitUi(s, 0)
+			return
+		}
 		e.masterTick(s)
 		return
 	}
@@ -1689,18 +2077,14 @@ func (e *Engine) OnMpvEvent(name string) {
 		return
 	}
 	e.mu.Lock()
-	after := e.onMpvEventLocked(name)
+	e.onMpvEventLocked(name)
 	e.mu.Unlock()
-	if after != nil {
-		after()
-	}
 }
 
-// onMpvEventLocked is OnMpvEvent under e.mu. F8: it returns the user-scrub
-// post as a closure — the settle sleep + time-pos read run OUTSIDE the
-// lock (the pre-F8 wiring held e.mu for seekSettle + the full write
-// deadline per scrub, starving every hotkey behind it).
-func (e *Engine) onMpvEventLocked(name string) (after func()) {
+// onMpvEventLocked is OnMpvEvent under e.mu. User scrubs enqueue onto the
+// single coalesced off-goroutine scrub worker (A5), so OnMpvEvent never sleeps
+// or blocks on Player.Pos() on the player.Events() consumer goroutine.
+func (e *Engine) onMpvEventLocked(name string) {
 	if name == "seek" {
 		if !e.lastSeekAt.IsZero() && e.Clock.Since(e.lastSeekAt) > 5*time.Second {
 			e.seekEcho = false // the echo never came (or is ancient): never eat a user scrub
@@ -1757,7 +2141,7 @@ func (e *Engine) onMpvEventLocked(name string) (after func()) {
 			e.localPause = wantPause
 			p := wantPause
 			e.heldPause = &p
-			e.heldAt = time.Now()
+			e.heldAt = e.Clock.Now()
 			return
 		}
 		e.postFollowerPauseLocked(wantPause)
@@ -1772,11 +2156,20 @@ func (e *Engine) onMpvEventLocked(name string) (after func()) {
 			e.logf("scrub stays local — the file is still settling (loadQuiet)")
 			return
 		}
-		// capture what the post needs; the settle + read run off the lock
-		master, hasSnap := e.Master, e.snap != nil
-		after = func() { e.postScrub(master, hasSnap) }
+		if !e.Master && e.snap == nil {
+			// F9: lone follower with no room snapshot — the local seek already
+			// moved mpv; log honestly without waiting on a scrub worker.
+			e.logf("scrub stays local — no master to tell yet")
+			return
+		}
+		if e.Master {
+			// Clear scrub baseline now so a poll arriving during the 150ms
+			// settle window cannot double-post a poll-detected seek.
+			e.lastPos = nil
+		}
+		// A5: settle + Pos() run on the coalesced off-goroutine scrub worker.
+		e.enqueueScrub(scrubReq{master: e.Master, hasSnap: e.snap != nil, gen: e.loadGen})
 	}
-	return
 }
 
 // postFollowerPauseLocked applies the follower's pause-post rules for a
@@ -1824,31 +2217,31 @@ func (e *Engine) postFollowerPauseLocked(wantPause bool) {
 	e.postDiscrete(room.Event{Type: typ})
 }
 
-// postScrub settles (time-pos must reach the scrub target) and reads the
-// reached position OFF the engine lock, then posts. The snapshot is
-// re-checked at post time: a heartbeat that landed during the settle is
-// fine — the scrub post is still the user's intent.
-func (e *Engine) postScrub(master, hasSnap bool) {
-	time.Sleep(seekSettle) // posts only: let time-pos reach the scrub target
+// postScrub reads the settled scrub position OFF the engine lock (invoked by
+// scrubLoop after seekSettle) and posts if the load generation still matches.
+func (e *Engine) postScrub(req scrubReq) {
 	t, ok := e.Player.Pos()
 	if !ok {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if master {
-		e.postDiscrete(room.Event{Type: "seek", T: t})
+	if e.loadGen != req.gen {
+		return // file changed during settle: scrub belongs to the previous load
+	}
+	if req.master {
+		e.postDiscrete(room.Event{Type: "seek", T: t, File: e.loaded})
 		e.lastPos = nil // poll scrub-check restarts fresh (no double post)
 		return
 	}
-	if e.snap == nil && !hasSnap {
+	if e.snap == nil && !req.hasSnap {
 		// F9: the scrub itself already moved the local film — only the
 		// post was skipped; say so instead of a silent divergence.
 		e.logf("scrub stays local — no master to tell yet")
 		return
 	}
 	e.lastPost = e.Clock.Now()
-	e.postDiscrete(room.Event{Type: "seek", T: t})
+	e.postDiscrete(room.Event{Type: "seek", T: t, File: e.loaded})
 }
 
 // postDiscrete posts one discrete event and mirrors it in the local log:
@@ -1901,7 +2294,7 @@ func (e *Engine) masterTick(s mpv.State) {
 	}
 	if s.Pos != nil {
 		if e.lastPos != nil && abs(*s.Pos-*e.lastPos-PollSecs) > SeekScrubThreshold {
-			e.postDiscrete(room.Event{Type: "seek", T: *s.Pos}) // user scrubbed
+			e.postDiscrete(room.Event{Type: "seek", T: *s.Pos, File: e.loaded}) // user scrubbed
 		}
 		// S3: the heartbeat carries the media duration, so the server can
 		// clamp a long-downtime join before EOF. Dur stays off the wire
@@ -1941,6 +2334,14 @@ func (e *Engine) followerTick(s mpv.State) {
 		// playing in a paused room.
 		e.setPause(e.snap.paused)
 		e.retryTyp = "" // F11 C1: the self-heal adoption supersedes a failed post's stamp
+		if !e.snap.paused {
+			// P1: heartbeat self-heal resumed playback (a discrete "play" was
+			// missed) — reset stall state so future stalls still fire and
+			// UiState.Mechanical does not stay stuck true.
+			e.autoPaused = false
+			e.mechPause = false
+			e.behind = 0
+		}
 		e.emitUi(mpv.State{Pos: s.Pos, Pause: e.snap.paused, Cache: s.Cache, Volume: s.Volume, Muted: s.Muted, Sub: s.Sub, Layout: s.Layout}, 0)
 		return
 	}
@@ -2092,7 +2493,7 @@ func (e *Engine) emitUi(s mpv.State, drift float64) {
 		by = "" // playing: the chip is not shown, the actor is moot
 	}
 	select {
-	case e.Ui <- UiState{Drift: drift, Pos: s.Pos, Paused: s.Pause, Cache: s.Cache, Volume: s.Volume, Muted: s.Muted, Stale: stale, PausedBy: by, Mechanical: e.mechPause, Sub: s.Sub, Layout: s.Layout, Room: roomHasSnap, Lobby: e.lobby}:
+	case e.Ui <- UiState{Drift: drift, Pos: s.Pos, Dur: e.dur, File: e.loaded, Paused: s.Pause, Cache: s.Cache, Volume: s.Volume, Muted: s.Muted, Stale: stale, PausedBy: by, Mechanical: e.mechPause, Sub: s.Sub, Layout: s.Layout, Room: roomHasSnap, Lobby: e.lobby}:
 	default:
 	}
 }

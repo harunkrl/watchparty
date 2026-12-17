@@ -11,8 +11,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,7 +27,16 @@ import (
 )
 
 // subClient caps the sidecar subtitle probe; matches client.py's timeout=5.
-var subClient = &http.Client{Timeout: 5 * time.Second}
+// DisableKeepAlives matches room.Client.call: Node reaps idle keep-alive
+// connections after ~5s and /subs probes are infrequent.
+var subClient = &http.Client{
+	Timeout:   5 * time.Second,
+	Transport: &http.Transport{DisableKeepAlives: true},
+}
+
+// subListMaxBytes bounds the /subs JSON response body so a misbehaving
+// server cannot cause unbounded memory allocation.
+const subListMaxBytes = 1 << 20
 
 // Fixed numbers from the plan: aggressive LAN readahead so upload hiccups
 // never stall playback (user-overridable via WATCHPARTY_MPV).
@@ -89,11 +98,13 @@ type Player struct {
 	// corrupts it (the engine's log goes through the program for the same
 	// reason). Use SetLogf to install it: the mpv stderr pump reads it
 	// concurrently.
-	Logf     func(format string, args ...any)
-	mu       sync.Mutex // guards pend, seq, drops, Logf and writes
-	pend     map[int]chan ipcMsg
-	seq      int
-	stderrCh chan string // mpv's stderr lines, bounded (the ring)
+	Logf         func(format string, args ...any)
+	mu           sync.Mutex // guards pend, seq, drops, Logf and writes
+	pend         map[int]chan ipcMsg
+	seq          int
+	stderrMu     sync.Mutex // guards stderrClosed and sends to stderrCh
+	stderrClosed bool
+	stderrCh     chan string // mpv's stderr lines, bounded (the ring)
 	// closeOnce makes Close idempotent; closeDone makes a second caller
 	// WAIT for the first one: the process must not exit while mpv is
 	// still being reaped (an orphan mpv is worse than a slow exit).
@@ -125,11 +136,7 @@ func Start(base string, extra []string) (*Player, error) {
 		return nil, err
 	}
 	cmd := exec.Command(bin, args...)
-	// a relative hit warns about cwd resolution (Go 1.19+ ErrDot); we
-	// deliberately accept it.
-	if errors.Is(cmd.Err, exec.ErrDot) {
-		cmd.Err = nil
-	}
+	setProcAttrs(cmd)
 	exited := make(chan struct{})
 	p := &Player{
 		base: strings.TrimRight(base, "/"), proc: cmd, dir: dir, exited: exited,
@@ -145,7 +152,6 @@ func Start(base string, extra []string) (*Player, error) {
 	out := &stderrWriter{p: p}
 	cmd.Stdout = out
 	cmd.Stderr = out
-	go p.drainStderr()
 	// Stdin nil = os.DevNull: otherwise mpv steals the keyboard from the TUI
 	if err := cmd.Start(); err != nil {
 		os.RemoveAll(dir)
@@ -153,6 +159,8 @@ func Start(base string, extra []string) (*Player, error) {
 	}
 	go func() {
 		_ = cmd.Wait()
+		out.Flush()
+		p.closeStderr()
 		close(exited) // Poll reports this as State{Exited: true}
 	}()
 	for i := 0; i < 50; i++ {
@@ -163,12 +171,24 @@ func Start(base string, extra []string) (*Player, error) {
 			// pause property so the master path hears space-bar presses
 			// instantly (the reply carries request_id 0 and is dropped)
 			_ = p.tell("observe_property", 1, "pause")
+			go p.drainStderr()
 			go p.readLoop()
 			return p, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-exited:
+			p.Close()
+			if diag := p.drainStartupStderr(); diag != "" {
+				return nil, fmt.Errorf("mpv exited before ipc ready: %s", diag)
+			}
+			return nil, fmt.Errorf("mpv exited before ipc ready")
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	p.Close()
+	if diag := p.drainStartupStderr(); diag != "" {
+		return nil, fmt.Errorf("could not connect to mpv ipc (%s)", diag)
+	}
 	return nil, fmt.Errorf("could not connect to mpv ipc")
 }
 
@@ -214,22 +234,58 @@ func randSuffix() string {
 
 // stderrWriter forwards mpv's diagnostics (stdout AND stderr) to the
 // player's log. exec serializes the writes when both streams share one
-// comparable writer, so the lines keep their order.
-type stderrWriter struct{ p *Player }
+// comparable writer, so the lines keep their order. Line-buffered so
+// arbitrary OS pipe read chunks do not split a diagnostic mid-line.
+type stderrWriter struct {
+	p   *Player
+	mu  sync.Mutex
+	buf []byte
+}
+
+const stderrLineMax = 4096
 
 func (w *stderrWriter) Write(b []byte) (int, error) {
-	for _, line := range strings.Split(strings.TrimRight(string(b), "\r\n"), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, b...)
+	for {
+		i := bytes.IndexByte(w.buf, '\n')
+		if i < 0 {
+			if len(w.buf) > stderrLineMax {
+				if line := strings.TrimSpace(string(w.buf)); line != "" {
+					w.p.pushStderr(line)
+				}
+				w.buf = w.buf[:0]
+			}
+			break
+		}
+		if line := strings.TrimSpace(string(w.buf[:i])); line != "" {
 			w.p.pushStderr(line)
 		}
+		w.buf = append(w.buf[:0], w.buf[i+1:]...)
 	}
 	return len(b), nil
+}
+
+// Flush pushes any trailing unterminated diagnostic line once mpv exits.
+func (w *stderrWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if line := strings.TrimSpace(string(w.buf)); line != "" {
+		w.p.pushStderr(line)
+	}
+	w.buf = w.buf[:0]
 }
 
 // pushStderr queues one mpv stderr line WITHOUT blocking: mpv must not
 // stall on our logging (a full stderr pipe would freeze the player). The
 // buffer is bounded — the oldest line is dropped instead.
 func (p *Player) pushStderr(line string) {
+	p.stderrMu.Lock()
+	defer p.stderrMu.Unlock()
+	if p.stderrClosed || p.stderrCh == nil {
+		return
+	}
 	select {
 	case p.stderrCh <- line:
 	default:
@@ -244,6 +300,48 @@ func (p *Player) pushStderr(line string) {
 	}
 }
 
+// closeStderr closes stderrCh once so drainStderr exits cleanly on shutdown.
+func (p *Player) closeStderr() {
+	p.stderrMu.Lock()
+	defer p.stderrMu.Unlock()
+	if !p.stderrClosed && p.stderrCh != nil {
+		p.stderrClosed = true
+		close(p.stderrCh)
+	}
+}
+
+// drainStartupStderr collects captured startup diagnostics (non-blocking)
+// so a failed Start() surfaces why mpv died instead of swallowing it.
+func (p *Player) drainStartupStderr() string {
+	if p.stderrCh == nil {
+		return ""
+	}
+	var lines []string
+	for {
+		select {
+		case line, ok := <-p.stderrCh:
+			if !ok {
+				goto done
+			}
+			lines = append(lines, line)
+		default:
+			goto done
+		}
+	}
+done:
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > 4 {
+		lines = lines[len(lines)-4:]
+	}
+	out := strings.Join(lines, "; ")
+	if len(out) > 300 {
+		out = out[:300] + "..."
+	}
+	return out
+}
+
 // drainStderr forwards the queued mpv lines to the client log. Until the
 // caller installs a logger the lines wait: mpv starts before the client
 // can wire it, and a stray stderr line would corrupt the alt-screen
@@ -254,17 +352,26 @@ func (p *Player) drainStderr() {
 	}
 }
 
-// logStderrNow logs one mpv line, waiting for the logger to be installed.
+// logStderrNow logs one mpv line, waiting for the logger to be installed
+// (or exiting cleanly if the player closed/exited before any logger arrived).
 func (p *Player) logStderrNow(line string) {
 	for {
 		p.mu.Lock()
 		f := p.Logf
+		closed := p.closed
 		p.mu.Unlock()
 		if f != nil {
 			f("mpv: %s", line)
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		if closed {
+			return
+		}
+		select {
+		case <-p.exited:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 
@@ -276,8 +383,15 @@ func (p *Player) SetLogf(f func(format string, args ...any)) {
 	p.mu.Unlock()
 }
 
-// mpvBinaryNames are the file names an mpv build can carry.
-var mpvBinaryNames = []string{"mpv", "mpv.exe"}
+// mpvCandidateNames returns the binary names to probe inside a bundle
+// folder, ordered for the current OS so Unix never picks a stray mpv.exe
+// and Windows prefers mpv.exe over a non-Windows mpv file.
+func mpvCandidateNames() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"mpv.exe", "mpv"}
+	}
+	return []string{"mpv"}
+}
 
 // mpvExeDir is the folder that holds the executable: the release bundle
 // ships its mpv there. A var so the tests can point it elsewhere.
@@ -305,15 +419,11 @@ func findMPV() (string, error) {
 			return p, nil
 		}
 	}
-	var relative string
+	// Reject exec.ErrDot (CWD shadowing): the bundled mpv next to the
+	// executable is already handled by findMPVIn above, and falling back
+	// to an arbitrary CWD mpv/mpv.exe is a PATH-hijack hazard on Windows.
 	if p, err := exec.LookPath("mpv"); err == nil {
-		if !errors.Is(err, exec.ErrDot) {
-			return p, nil
-		}
-		relative = p // "./mpv": the current folder happens to hold it
-	}
-	if relative != "" {
-		return relative, nil
+		return p, nil
 	}
 	return "", fmt.Errorf("mpv not found (looked in %s)", strings.Join(looked, ", "))
 }
@@ -321,8 +431,9 @@ func findMPV() (string, error) {
 // findMPVIn returns the mpv binary inside dir: a sibling first, then an
 // mpv* subfolder (the bundle layout). "" when there is none.
 func findMPVIn(dir string) string {
-	for _, name := range mpvBinaryNames {
-		if p := filepath.Join(dir, name); isRegularFile(p) {
+	names := mpvCandidateNames()
+	for _, name := range names {
+		if p := filepath.Join(dir, name); isExecutableFile(p) {
 			return p
 		}
 	}
@@ -335,8 +446,8 @@ func findMPVIn(dir string) string {
 			continue
 		}
 		sub := filepath.Join(dir, e.Name())
-		for _, name := range mpvBinaryNames {
-			if p := filepath.Join(sub, name); isRegularFile(p) {
+		for _, name := range names {
+			if p := filepath.Join(sub, name); isExecutableFile(p) {
 				return p
 			}
 		}
@@ -344,9 +455,15 @@ func findMPVIn(dir string) string {
 	return ""
 }
 
-func isRegularFile(path string) bool {
+func isExecutableFile(path string) bool {
 	fi, err := os.Stat(path)
-	return err == nil && fi.Mode().IsRegular()
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
+		return false
+	}
+	return true
 }
 
 // Events exposes mpv's pushed notifications (never closed; drops when full).
@@ -412,8 +529,10 @@ func (p *Player) readLoop() {
 			}
 		}
 	}
+	scErr := sc.Err()
 	p.mu.Lock()
-	if !p.closed && p.dead != nil {
+	wasClosed := p.closed
+	if !wasClosed && p.dead != nil {
 		// the IPC died with mpv alive: every later command fails and the
 		// client would freeze on a stale frame — report it instead
 		close(p.dead)
@@ -423,6 +542,9 @@ func (p *Player) readLoop() {
 		ch <- ipcMsg{Error: "ipc closed"}
 	}
 	p.mu.Unlock()
+	if !wasClosed && scErr != nil {
+		p.logf("mpv: ipc read error: %v", scErr)
+	}
 }
 
 // logf routes a diagnostic to the caller's logger. stderr would corrupt
@@ -505,11 +627,30 @@ func (p *Player) writeLocked(v any) error {
 	if err != nil {
 		return err
 	}
+	line := append(b, '\n')
 	// a hung write (busy mpv, full socket buffer) must not stall the
 	// engine's mutex: bound every IPC write
 	_ = p.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, err = p.conn.Write(append(b, '\n'))
+	n, err := p.conn.Write(line)
+	if n > 0 && n < len(line) {
+		// a partial JSON line left in the pipe/socket desyncs subsequent
+		// commands; tear down IPC so readLoop fails waiters cleanly
+		_ = p.conn.Close()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
 	return err
+}
+
+// getUntil reads one mpv property bounded by deadline (and cmdTimeout).
+func (p *Player) getUntil(deadline time.Time, prop string) (any, error) {
+	raw, err := p.cmdUntil(deadline, "get_property", prop)
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	var v any
+	return v, json.Unmarshal(raw, &v)
 }
 
 // Get reads one mpv property; nil means "no value" (e.g. time-pos when idle).
@@ -560,6 +701,10 @@ func (p *Player) batchGet(props []string) (map[string]any, bool) {
 	}
 	_ = p.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	n, err := p.conn.Write(buf.Bytes())
+	if n > 0 && n < buf.Len() {
+		// partial batch write splits a JSON line and desyncs IPC framing
+		_ = p.conn.Close()
+	}
 	p.mu.Unlock()
 	if err != nil || n != buf.Len() { // a short write would split a command
 		p.mu.Lock()
@@ -737,33 +882,32 @@ func (p *Player) StartLoad(name string) (string, error) {
 // WaitLive blocks until name is the live, seekable file or the deadline
 // passes. F6-A1: this is the load settle's GUARANTEED signal — the mpv
 // events channel drops under stall, so it can never be the trigger. Every
-// IPC round trip is taken only while budget remains: a wedged mpv may
-// overshoot the deadline by ONE cmdTimeout, never by two (master-2
-// condition on the old loop's tail).
+// IPC round trip is bounded by the caller's deadline via cmdUntil, and an
+// exited player or dead IPC aborts the wait immediately.
 func (p *Player) WaitLive(name string, deadline time.Time) bool {
 	vurl := fmt.Sprintf("%s/v/%s", p.base, url.PathEscape(name))
 	pathOK := false
 	for time.Until(deadline) > 0 {
 		if !pathOK {
-			got, _ := p.Get("path") // may eat the whole remaining budget
+			got, _ := p.getUntil(deadline, "path")
 			pathOK = got == vurl
 		} else {
-			if v, _ := p.Get("seekable"); v == true {
+			if v, _ := p.getUntil(deadline, "seekable"); v == true {
 				return true
 			}
 			pathOK = false // seekable lags: re-confirm the path next round
 		}
-		if time.Until(deadline) <= 0 {
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	// one final honest check after the deadline — a single Get pair
-	// (up to ~2x cmdTimeout; the caller is the lock-free continuation,
-	// so this tail cannot stall the UI)
-	if got, _ := p.Get("path"); got == vurl {
-		if v, _ := p.Get("seekable"); v == true {
-			return true
+		wait := min(100*time.Millisecond, rem)
+		select {
+		case <-p.exited:
+			return false
+		case <-p.dead:
+			return false
+		case <-time.After(wait):
 		}
 	}
 	return false
@@ -848,10 +992,19 @@ func (p *Player) SubCandidates(name string) ([]string, error) {
 	return subCandidates(subs, name), nil
 }
 
+// subAttachTimeout bounds manual /sub's IPC reply wait on the single tell
+// worker: long enough for a healthy mpv to answer sub-add, short enough
+// that a wedged player cannot stall room pause/seek for the full 5s cmdTimeout.
+var subAttachTimeout = 500 * time.Millisecond
+
 // AttachSub selects ONE sidecar subtitle for the CURRENT video (a sub-add
-// tell; never a loadfile — the film keeps playing). /sub's attach step.
+// command reading mpv's reply; never a loadfile — the film keeps playing).
+// /sub's attach step: reading the reply ensures rejected subtitles report a
+// real error instead of logging false success (F1/F11 honesty), while the
+// tight budget bounds worst-case stall on the single tell worker.
 func (p *Player) AttachSub(name string) error {
-	return p.tell("sub-add", fmt.Sprintf("%s/sub/%s", p.base, url.PathEscape(name)), "select")
+	_, err := p.cmdUntil(time.Now().Add(subAttachTimeout), "sub-add", fmt.Sprintf("%s/sub/%s", p.base, url.PathEscape(name)), "select")
+	return err
 }
 
 // listTimeout bounds the /subs probe when the caller brings no deadline
@@ -877,7 +1030,7 @@ func (p *Player) subList(deadline time.Time) ([]string, error) {
 		return nil, fmt.Errorf("server answered %s", resp.Status)
 	}
 	var subs []string
-	if err := json.NewDecoder(resp.Body).Decode(&subs); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, subListMaxBytes)).Decode(&subs); err != nil {
 		return nil, err
 	}
 	return subs, nil
@@ -894,12 +1047,18 @@ func (p *Player) Poll(ctx context.Context, period time.Duration, out chan<- Stat
 		case <-ctx.Done():
 			return
 		case <-p.exited:
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case out <- State{Exited: true}:
 			case <-ctx.Done():
 			}
 			return
 		case <-p.dead:
+			if ctx.Err() != nil {
+				return
+			}
 			// the IPC died under us: the client cannot drive mpv any more
 			select {
 			case out <- State{Exited: true}:
@@ -924,6 +1083,9 @@ func (p *Player) Poll(ctx context.Context, period time.Duration, out chan<- Stat
 		st.Dur, _ = numProp(props, "duration")
 		st.Layout = audioLayout(props)
 		st.Sub = subLang(props)
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case out <- st:
 		case <-ctx.Done():
@@ -958,6 +1120,7 @@ func (p *Player) Close() {
 				<-p.exited
 			}
 		}
+		p.closeStderr()
 		os.RemoveAll(p.dir)
 	})
 	<-p.closeDone

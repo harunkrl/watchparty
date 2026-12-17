@@ -253,6 +253,7 @@ func TestLoadQuietSuppressesSeekPost(t *testing.T) {
 	}
 	e.Clock = fakeClock{since: 6 * time.Second}
 	e.OnMpvEvent("seek") // genuine scrub past the window: posted
+	waitScrub(t, e)
 	if n := countType(t, po.all(t), "seek"); n != 1 {
 		t.Fatalf("scrub after the window must post: %v", evType(t, po.all(t)))
 	}
@@ -278,6 +279,7 @@ func TestSeekEchoConsumedOnce(t *testing.T) {
 	pl.setPos(20)                                     // user scrub
 	e.Clock = stepClock{now: t0.Add(4 * time.Second)} // soak timing: past actuateQuiet, inside the echo window
 	e.OnMpvEvent("seek")
+	waitScrub(t, e)
 	if n := countType(t, po.all(t), "seek"); n != 1 {
 		t.Fatalf("user scrub eaten by the echo gate: %v", evType(t, po.all(t)))
 	}
@@ -287,6 +289,7 @@ func TestSeekEchoConsumedOnce(t *testing.T) {
 	e.Clock = stepClock{now: t0.Add(10 * time.Second)} // 6s past the fresh pending echo
 	pl.setPos(25)
 	e.OnMpvEvent("seek")
+	waitScrub(t, e)
 	if n := countType(t, po.all(t), "seek"); n != 2 {
 		t.Fatalf("expired pending echo ate a scrub: %v", evType(t, po.all(t)))
 	}

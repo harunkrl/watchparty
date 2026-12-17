@@ -4,7 +4,6 @@ package room_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -118,14 +117,16 @@ func TestM1_PostRoundTripAndOwnEchoFiltered(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// post a chat from a remote id by hand; the stream must surface it
-	go func() {
-		body, _ := json.Marshal(room.Event{Type: "chat", From: "bob-9", Nick: "bob", Text: "remote-selam"})
-		resp, _ := http.Post(base+"/cmd", "application/json", strings.NewReader(string(body)))
-		if resp != nil {
-			resp.Body.Close()
-		}
-	}()
+	// register remote peer "bob-9" via SSE so server.js accepts its chat (R1a)
+	bob := room.New(base, "bob-9")
+	bobOut := make(chan room.Event, 8)
+	go func() { _ = bob.Stream(ctx, "bob", bobOut) }()
+	<-bobOut // drain bob's hello
+
+	// post a chat from the remote peer; alice's stream must surface it
+	if err := bob.Post(room.Event{Type: "chat", Nick: "bob", Text: "remote-selam"}); err != nil {
+		t.Fatal(err)
+	}
 
 	deadline := time.After(4 * time.Second)
 	for {

@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"watchparty/client-go/internal/cmd"
 	"watchparty/client-go/internal/mpv"
@@ -184,12 +186,15 @@ type Model struct {
 	draft         string          // saved while browsing history
 	zen           bool            // movie-night mode: one status line + input only
 	sysOff        bool            // ctrl+g: system pane hidden
-	helpOpen      bool            // F1: passive keys overlay (every other key keeps working)
+	helpOpen      bool            // F1: the keys pane is up (UI-1) — it owns navigation and confirmation until F1/esc closes it
+	helpVp        viewport.Model  // the keys pane's own viewport: its scroll state is neither the chat's nor the picker's
+	helpW         int             // the width helpVp's rows were folded for (re-folded only when it changes)
 	subInFlight   map[subKey]bool // /sub probes still answering: duplicate guard
 	lastCSIHint   time.Time       // unknown-key-sequence hint rate limit (F9)
 	resizing      bool            // A4: a resize storm is in flight (the settle re-syncs)
 	gone          []string        // departed nicks, shown offline (cap 5)
 	eq            []float64       // vibe equalizer bar heights 0..1
+	eqArmed       bool            // an eqTick timer is currently in flight
 	compOpen      bool            // Tab menu of command/file completions
 	compItems     []compItem
 	compCursor    int
@@ -219,12 +224,39 @@ func New(nick string, api *room.Client, player *mpv.Player, master bool, engine 
 		spin:     spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(dim)),
 		histIdx:  -1, width: 80, height: 24,
 		vp: viewport.New(76, 14), sysVp: viewport.New(76, 2),
+		helpVp: viewport.New(76, 14),
 	}
 	return m.syncLayout()
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.spin.Tick, tea.Tick(eqPeriod, eqTick))
+	cmds := []tea.Cmd{textinput.Blink}
+	if m.height == 0 {
+		cmds = append(cmds, m.spin.Tick)
+	}
+	if m.eqLive() {
+		cmds = append(cmds, tea.Tick(eqPeriod, eqTick))
+	}
+	return tea.Batch(cmds...)
+}
+
+// eqLive reports whether the decorative equalizer is visible and animating.
+func (m Model) eqLive() bool {
+	return !m.zen && m.dashOn() && m.vibeH() > 0 &&
+		m.st != nil && m.st.Pos != nil && !m.roomPaused()
+}
+
+// maybeArmEq arms at most one eqTick timer when entering a live equalizer
+// state; idle, paused, zen, and stacked modes incur zero equalizer ticks.
+func (m Model) maybeArmEq(c tea.Cmd) (Model, tea.Cmd) {
+	if m.eqLive() && !m.eqArmed {
+		m.eqArmed = true
+		if c == nil {
+			return m, tea.Tick(eqPeriod, eqTick)
+		}
+		return m, tea.Batch(c, tea.Tick(eqPeriod, eqTick))
+	}
+	return m, c
 }
 
 // eqTick drives the vibe equalizer animation.
@@ -260,20 +292,25 @@ func postEvent(api *room.Client, ev room.Event) tea.Cmd {
 	}
 }
 
-// playFile mirrors client.py's play: load locally first, then tell the
-// room. The engine is told too (OwnLoad) — our own load never comes back
-// as a room event, and without it a later hello would reload the very
-// file mpv is already playing (F3, master half). F1: the sidecar attach
-// is the ENGINE's job now (the poll hook attaches it as soon as the file
-// is live) — the picker's private WaitLive+AttachSubs goroutine is gone:
-// it could attach nothing when the file went live late, and it could
-// attach twice.
+// playFile mirrors client.py's play: route through engine.Play when an
+// engine with a player is wired so the load shares resetForFileLocked and
+// rides postQueue/Drain (eliminating stale-paused loads and failed-POST
+// wrong-file lockouts). Falls back to direct StartLoad + Post when tests
+// run without an engine player.
 func playFile(pl *mpv.Player, api *room.Client, engine *sync.Engine, name string) tea.Cmd {
 	return func() tea.Msg {
+		if engine != nil && engine.Player != nil {
+			if err := engine.Play(name); err != nil {
+				return errMsg{err}
+			}
+			return loadedMsg{name}
+		}
 		if _, err := pl.StartLoad(name); err != nil {
 			return errMsg{err}
 		}
-		engine.OwnLoad(name)
+		if engine != nil {
+			engine.OwnLoad(name)
+		}
 		if err := api.Post(room.Event{Type: "load", Name: name}); err != nil {
 			return errMsg{err}
 		}
@@ -295,8 +332,14 @@ func (m Model) fetchDuration(name string) tea.Cmd {
 	if pl == nil {
 		return func() tea.Msg { return nil } // no player (tests): nothing to probe
 	}
+	wantSuffix := "/v/" + url.PathEscape(name)
 	return func() tea.Msg {
 		for i := 0; i < durProbes; i++ {
+			if p, err := pl.Get("path"); err == nil {
+				if ps, ok := p.(string); ok && ps != "" && !strings.HasSuffix(ps, wantSuffix) {
+					return nil // mpv moved on to another file: do not poison durCache
+				}
+			}
 			if v, err := pl.Get("duration"); err == nil && v != nil {
 				if d, ok := v.(float64); ok && d > 0 {
 					return durationMsg{name, d}
@@ -337,18 +380,37 @@ func (m Model) addEntry(e entry) Model {
 	return m
 }
 
+// sanitizeText strips ANSI escape sequences (CSI/OSC/DCS/etc.) and C0/DEL
+// control characters from untrusted peer/server text before rendering.
+func sanitizeText(s string) string {
+	s = ansi.Strip(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\t' || r == '\n' || r == '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // logChat records an INBOUND chat line (SSE event): never ours, even when
 // the display name matches — the room layer already drops our own echoes by
 // sender id, and the roster is nick-unique.
 func (m Model) logChat(nick, text string) Model {
-	return m.addEntry(entry{kind: entChat, nick: nick, text: text, at: time.Now()})
+	return m.addEntry(entry{kind: entChat, nick: sanitizeText(nick), text: sanitizeText(text), at: time.Now()})
 }
 
 // logOwn records the local echo of a line typed here (the server never
 // reflects our own chat back). Ownership comes from this call site, never
 // from the nickname: it decides the side in a two-person room.
 func (m Model) logOwn(text string) Model {
-	return m.addEntry(entry{kind: entChat, nick: m.nick, own: true, text: text, at: time.Now()})
+	return m.addEntry(entry{kind: entChat, nick: sanitizeText(m.nick), own: true, text: sanitizeText(text), at: time.Now()})
 }
 
 func (m Model) logEvent(text string) Model {
@@ -368,6 +430,7 @@ func (m Model) logf(format string, args ...any) Model {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m, c := m.update(msg)
+	m, c = m.maybeArmEq(c)
 	return m.syncViewport(), c
 }
 
@@ -392,9 +455,19 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 			return m, c
 		}
 		var c tea.Cmd
-		m.vp, c = m.vp.Update(msg)
+		if m.helpOpen { // the keys pane owns the wheel (it has nothing to click through)
+			m.helpVp, c = m.helpVp.Update(msg)
+		} else {
+			m.vp, c = m.vp.Update(msg)
+		}
 		return m, c
 	case tea.KeyMsg:
+		if m.helpOpen { // the visible keys pane owns navigation and confirmation first (UI-1)
+			hm, c, owned := m.helpKeys(msg)
+			if owned {
+				return hm, c
+			}
+		}
 		if m.mode == modePick {
 			return m.pickKeys(msg)
 		}
@@ -407,16 +480,36 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 			m = m.csiHint(fmt.Sprintf("%v", msg))
 		}
 	case spinner.TickMsg:
+		if m.height > 0 {
+			return m, nil // connecting screen is gone; stop idle ticks
+		}
 		var sc tea.Cmd
 		m.spin, sc = m.spin.Update(msg)
 		return m, sc
 	case eqTickMsg:
-		return m.stepEq(), tea.Tick(eqPeriod, eqTick)
+		m = m.stepEq()
+		if !m.eqLive() {
+			m.eqArmed = false
+			return m, nil
+		}
+		m.eqArmed = true
+		return m, tea.Tick(eqPeriod, eqTick)
 	case room.Event:
-		return m.onEvent(msg)
+		m, c := m.onEvent(msg)
+		return m.syncLayout(), c
 	case sync.UiState:
 		st := msg
 		m.st = &st
+		if st.Dur > 0 && st.File != "" {
+			if m.durCache == nil {
+				m.durCache = map[string]float64{}
+			}
+			m.durCache[st.File] = st.Dur
+			if m.now == "" || st.File == m.now {
+				m.duration = st.Dur
+			}
+		}
+		return m.syncLayout(), nil
 	case subMsg: // the /sub probe answered (off the update thread)
 		delete(m.subInFlight, msg.key) // the guard clears on answer AND cancel
 		if msg.err != nil {
@@ -496,17 +589,18 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 		if msg.name != m.now {
 			var c tea.Cmd
 			m, c = m.setFile(msg.name)
-			return m, c
+			return m.syncLayout(), c
 		}
 	case durationMsg:
-		if msg.name == m.now && msg.dur > 0 {
-			m.duration = msg.dur
-		}
-		if msg.dur > 0 { // remember it: the next load of this file is instant
+		if msg.dur > 0 && (msg.name == m.now || m.now == "") {
 			if m.durCache == nil {
 				m.durCache = map[string]float64{}
 			}
 			m.durCache[msg.name] = msg.dur
+			if msg.name == m.now {
+				m.duration = msg.dur
+				return m.syncLayout(), nil
+			}
 		}
 	}
 	return m, nil
@@ -653,14 +747,9 @@ func (m Model) inputKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 	case "ctrl+g": // system pane toggle: hide the machine chatter
 		m.sysOff = !m.sysOff
 		return m.syncLayout(), nil
-	case "f1": // F5: the passive keys overlay — every other key keeps working
-		m.helpOpen = !m.helpOpen
-		return m.syncLayout(), nil
+	case "f1": // the keys pane (UI-1): it owns navigation while it is up
+		return m.openHelp()
 	case "esc":
-		if m.helpOpen { // the overlay's esc closes the overlay, not the input
-			m.helpOpen = false
-			return m.syncLayout(), nil
-		}
 		m.input.SetValue("")
 		m.vp.GotoBottom()
 	case "up":
@@ -715,19 +804,13 @@ func (m Model) openPicker(act pickAction) (Model, tea.Cmd) {
 }
 
 // pickKeys handles the cursor list: arrows/j/k move, enter does what the
-// picker was opened for (play or queue), esc backs. F1 toggles the help
-// overlay here too (F5): while it is up, esc closes the OVERLAY first —
-// the picker stays open.
+// picker was opened for (play or queue), esc backs. F1 opens the keys pane
+// over it: while that pane is up helpKeys owns every key (esc closes the
+// pane first — the picker stays open, untouched).
 func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
-	if msg.String() == "f1" {
-		m.helpOpen = !m.helpOpen
-		return m.syncLayout(), nil
-	}
-	if m.helpOpen && msg.String() == "esc" {
-		m.helpOpen = false
-		return m.syncLayout(), nil
-	}
 	switch msg.String() {
+	case "f1":
+		return m.openHelp()
 	case "ctrl+c": // the picker owns the keys, but ctrl+c must always quit
 		return m, tea.Quit
 	case "up", "k":
@@ -757,9 +840,86 @@ func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 	return m, nil
 }
 
+// openHelp shows the keys pane at its top (UI-1): from here on it owns
+// navigation and confirmation until F1 or esc closes it. The chat and the
+// picker keep their own state underneath, exactly as they were.
+func (m Model) openHelp() (Model, tea.Cmd) {
+	m.helpOpen = true
+	m.helpVp.GotoTop()
+	return m.syncLayout(), nil
+}
+
+// helpKeys is the keys pane's keyboard ownership while it is visible
+// (UI-1): navigation and confirmation belong to the pane. Over the chat
+// input the direct playback hotkeys and draft typing keep working (the F5
+// passivity pins); over the picker NOTHING reaches the picker until it is
+// visible again — a room event may have opened it under the pane. owned
+// tells whether the key was consumed here.
+func (m Model) helpKeys(msg tea.KeyMsg) (Model, tea.Cmd, bool) {
+	switch msg.String() {
+	case "f1", "esc":
+		m.helpOpen = false
+		return m.syncLayout(), nil, true
+	case "ctrl+c":
+		return m, tea.Quit, true
+	case "ctrl+p": // the picker must be visible before it accepts anything
+		m.helpOpen = false
+		if m.mode != modePick {
+			var c tea.Cmd
+			m, c = m.openPicker(pickActPlay)
+			return m, c, true
+		}
+		return m.syncLayout(), nil, true
+	case "up":
+		m.helpVp.ScrollUp(1)
+		return m, nil, true
+	case "down":
+		m.helpVp.ScrollDown(1)
+		return m, nil, true
+	case "pgup":
+		m.helpVp.ScrollUp(m.helpVp.Height)
+		return m, nil, true
+	case "pgdown":
+		m.helpVp.ScrollDown(m.helpVp.Height)
+		return m, nil, true
+	case "home":
+		m.helpVp.GotoTop()
+		return m, nil, true
+	case "end":
+		m.helpVp.GotoBottom()
+		return m, nil, true
+	case "enter", "tab": // sending and completion wait until the pane closes
+		return m, nil, true
+	}
+	return m, nil, m.mode == modePick // a covered picker owns no key at all
+}
+
+// syncHelp keeps the keys pane's viewport current, from the layout the
+// frame will actually draw: UI state can change the pane's height with no
+// resize (the last-watched card, the completion menu), so the size is read
+// on every sync. The rows are folded only when the width changes — a status
+// tick never rebuilds the sheet, so it never re-scrolls it — and the offset
+// is clamped to the pane as drawn (End/PgDn must reach the last visible row).
+func (m *Model) syncHelp() {
+	cw, vh, _, _, _ := m.layout()
+	m.helpVp.Width, m.helpVp.Height = cw, vh
+	if m.helpW != cw {
+		m.helpVp.SetContent(strings.Join(m.helpRows(cw), "\n"))
+		m.helpW = cw
+	}
+	m.helpVp.SetYOffset(m.helpVp.YOffset)
+}
+
+// helpHint is the keys pane's own control line: the dashboard hotbar shows
+// it while the pane is up (the hotbar's shortcuts are not what the keys
+// do there).
+func (m Model) helpHint() string {
+	return "keys: ↑/↓ · pgup/pgdn · home/end scroll · enter/tab wait · [F1] or esc closes · ctrl+p files"
+}
+
 // verbs is the tab-completion candidate set (the TUI dispatches these;
 // sub/subdelay are TUI-local and never reach the headless verb parser).
-var verbs = []string{"pick", "play", "queue", "sub", "subdelay", "skip", "chat", "list", "help", "quit"}
+var verbs = []string{"pick", "play", "queue", "sub", "subdelay", "skip", "invite", "chat", "list", "help", "quit"}
 
 // verbDescs feeds the Tab menu.
 var verbDescs = map[string]string{
@@ -769,6 +929,7 @@ var verbDescs = map[string]string{
 	"sub":      "attach a sidecar subtitle",
 	"subdelay": "shift your subtitle timing",
 	"skip":     "jump to the next file",
+	"invite":   "show the room invite address",
 	"chat":     "send a message",
 	"list":     "list videos on the server",
 	"help":     "show commands",
@@ -882,11 +1043,14 @@ func (m Model) barClick(msg tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 	cw := m.contentWidth()
-	left := frame.GetHorizontalFrameSize() - 1 // border + padding, bar starts after
-	if msg.X < left || msg.X > left+cw {
+	elapsed, total := clockStr(*m.st.Pos), clockStr(m.duration)
+	// frame left border (col 0) + padding (col 1) + elapsed + space = bar start
+	left := 3 + lipgloss.Width(elapsed)
+	barW := max(8, cw-lipgloss.Width(elapsed)-lipgloss.Width(total)-4)
+	if msg.X < left || msg.X > left+barW {
 		return nil
 	}
-	frac := float64(msg.X-left) / float64(cw)
+	frac := min(max(float64(msg.X-left)/float64(barW), 0), 1)
 	t := frac * m.duration
 	return m.seekRoom(t)
 }
@@ -903,12 +1067,10 @@ func (m Model) dashBarClick(msg tea.MouseMsg) tea.Cmd {
 	}
 	cw := m.width - 4 // the band's content width
 	elapsed, total := clockStr(*m.st.Pos), clockStr(m.duration)
-	// the bar starts after the border, the padding, the elapsed label AND
-	// the space that follows it (progressBar lays it out that way — the
-	// comment claimed that before the arithmetic did, A5 W7)
-	left := 3 + lipgloss.Width(elapsed) + 1
-	barW := cw - lipgloss.Width(elapsed) - lipgloss.Width(total) - 4
-	if barW < 1 || msg.X < left || msg.X > left+barW {
+	// box border (col 0) + padding (col 1) + elapsed + space = bar start
+	left := 3 + lipgloss.Width(elapsed)
+	barW := max(8, cw-lipgloss.Width(elapsed)-lipgloss.Width(total)-4)
+	if msg.X < left || msg.X > left+barW {
 		return nil
 	}
 	frac := min(max(float64(msg.X-left)/float64(barW), 0), 1)
@@ -1005,6 +1167,9 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 		return m.logf("> %s", usageTUI), nil
 	}
 	if strings.HasPrefix(body, "/") {
+		if utf8.RuneCountInString(body) > cmd.ChatMaxLen {
+			return m.failf("chat too long (max %d chars)", cmd.ChatMaxLen)
+		}
 		m = m.logOwn(body)
 		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: body})
 	}
@@ -1251,30 +1416,31 @@ func (m Model) onEvent(ev room.Event) (Model, tea.Cmd) {
 // nick names its actor, our own (or an unstamped) event keeps the bare
 // format.
 func RenderEvent(ev room.Event, self string) string {
+	nick := sanitizeText(ev.Nick)
 	switch ev.Type {
 	case "hello":
-		return fmt.Sprintf("> room: now=%s queue=%s", orDash(ev.Now), queueStr(ev.Queue))
+		return fmt.Sprintf("> room: now=%s queue=%s", orDash(sanitizeText(ev.Now)), queueStr(ev.Queue))
 	case "join":
-		return fmt.Sprintf("> %s joined", ev.Nick)
+		return fmt.Sprintf("> %s joined", nick)
 	case "bye":
-		return fmt.Sprintf("> %s left", ev.Nick)
+		return fmt.Sprintf("> %s left", nick)
 	case "chat":
-		return fmt.Sprintf("[%s] %s", ev.Nick, ev.Text)
+		return fmt.Sprintf("[%s] %s", nick, sanitizeText(ev.Text))
 	case "queue":
-		return fmt.Sprintf("> queue: %s", queueStr(ev.Queue)) + actor(ev.Nick, self)
+		return fmt.Sprintf("> queue: %s", queueStr(ev.Queue)) + actor(nick, self)
 	case "load":
-		return fmt.Sprintf("> load %s", ev.Name) + actor(ev.Nick, self)
+		return fmt.Sprintf("> load %s", sanitizeText(ev.Name)) + actor(nick, self)
 	case "play", "pause":
 		if ev.Mechanical {
 			// a stall on the other side's link: nobody pressed anything, so
 			// the log must not blame a human either (m2-S2, A5 W4)
 			return "> " + ev.Type + " " + stallMark
 		}
-		return "> " + ev.Type + actor(ev.Nick, self)
+		return "> " + ev.Type + actor(nick, self)
 	case "notice":
-		return "> " + ev.Text
+		return "> " + sanitizeText(ev.Text)
 	case "seek":
-		return fmt.Sprintf("> seek @%.1fs%s", ev.T, actor(ev.Nick, self))
+		return fmt.Sprintf("> seek @%.1fs%s", ev.T, actor(nick, self))
 	}
 	return ""
 }
@@ -1295,8 +1461,12 @@ func actor(nick, self string) string {
 // syncLayout applies the derived geometry (viewport size, input width) to
 // the widgets; layout() below is the single source of the math.
 func (m Model) syncLayout() Model {
+	wasAtBottom := m.vp.AtBottom()
 	cw, vh, _, _, _ := m.layout()
 	m.vp.Width, m.vp.Height = cw, vh
+	if wasAtBottom {
+		m.vp.GotoBottom()
+	}
 	m.sysVp.Width, m.sysVp.Height = cw, 2
 	m.input.Prompt = m.prompt()
 	m.input.Width = max(10, cw-lipgloss.Width(m.prompt())-1)
@@ -1306,13 +1476,12 @@ func (m Model) syncLayout() Model {
 // syncViewport rebuilds the viewport content (chat or picker) while keeping
 // follow-bottom: fresh lines stick only when the user is at the bottom.
 func (m Model) syncViewport() Model {
+	// the keys pane lives in its own viewport; the chat/picker viewport
+	// underneath keeps updating, so closing the pane reveals it current
 	if m.helpOpen {
-		// F5: the passive help overlay — the content box shows the keys while
-		// it is up, but the KEY ROUTING is untouched: every other key keeps
-		// behaving normally (only F1/esc close it).
-		m.vp.SetContent(strings.Join(m.helpLines(), "\n"))
-		m.vp.GotoBottom()
-	} else if m.mode == modePick {
+		m.syncHelp()
+	}
+	if m.mode == modePick {
 		m.vp.SetContent(strings.Join(m.pickLines(), "\n"))
 		if m.pickCursor < m.vp.YOffset {
 			m.vp.SetYOffset(m.pickCursor)
@@ -1354,10 +1523,10 @@ func (m Model) layoutCore() (cw, vh int, showBar, showSys, showFooter bool) {
 	if inner < 3 {
 		inner = 3
 	}
-	if m.zen { // movie-night mode: one header row + chat + input, nothing else
+	if m.zen { // movie-night mode: one header row + chat + lobby + input, nothing else
 		return cw, max(1, inner-2-m.lobbyCardH()), false, false, false
 	}
-	fixed := 3 // two header lines + input
+	fixed := 3 + m.lobbyCardH() // two header lines + input + L1 lobby card
 	showBar = m.duration > 0 && m.st != nil && m.st.Pos != nil && inner-fixed >= 6
 	if showBar {
 		fixed++
@@ -1376,14 +1545,13 @@ func (m Model) layoutCore() (cw, vh int, showBar, showSys, showFooter bool) {
 // layout is layoutCore minus the rows the open completion menu borrows:
 // the menu floats above the input, its rows come out of the chat, or
 // the frame grows past the terminal and the header scrolls off
-// (A3-UI5 follow-up).
+// (A3-UI5 follow-up). lobbyCardH is already accounted for in layoutCore.
 func (m Model) layout() (cw, vh int, showBar, showSys, showFooter bool) {
 	if !m.zen && m.dashOn() { // dashboard: the chat box lives in the column
 		return m.chatWidth(), m.chatBoxH(), false, false, false
 	}
 	cw, vh, showBar, showSys, showFooter = m.layoutCore()
-	// the L1 lobby card borrows rows above the input, same deal as the menu
-	return cw, max(1, vh-m.menuRows()-m.lobbyCardH()), showBar, showSys, showFooter
+	return cw, max(1, vh-m.menuBudget()), showBar, showSys, showFooter
 }
 
 // contentWidth is the usable width inside the frame.
@@ -1396,7 +1564,7 @@ func (m Model) contentWidth() int {
 }
 
 func (m Model) prompt() string {
-	nick := m.nick
+	nick := sanitizeText(m.nick)
 	// the prompt must leave room for the input (10 cols minimum): a long
 	// nickname would otherwise grow the row past the frame
 	if budget := m.contentWidth() - 12; budget > 0 && lipgloss.Width(nick) > budget {
@@ -1447,6 +1615,7 @@ func (m Model) padChatBottom(content string) string {
 // hello print, the /invite re-print and the lobby card. Empty when the
 // server has not offered an address yet (no hello yet / hello failed).
 func inviteLine(invite, alt string) string {
+	invite, alt = sanitizeText(invite), sanitizeText(alt)
 	if invite == "" {
 		return ""
 	}
@@ -1477,9 +1646,10 @@ func (m Model) inviteLines() string {
 	}
 	out := dim.Render("no messages yet — invite them:")
 	for _, a := range addrs {
-		line := title.Render("  " + a)
+		sa := sanitizeText(a)
+		line := title.Render("  " + sa)
 		if len(addrs) > 1 {
-			if label := inviteLabel(a); label != "" {
+			if label := inviteLabel(sa); label != "" {
 				line += " " + dim.Render(label)
 			}
 		}
@@ -1520,7 +1690,7 @@ func (m Model) lobbyLines(w int) []string {
 	if lob.Paused {
 		pause = " ⏸"
 	}
-	line := fitWidth(fmt.Sprintf("last watched: %s · %s%s — enter resume · /play pick another", lob.Now, pos, pause), w)
+	line := fitWidth(fmt.Sprintf("last watched: %s · %s%s — enter resume · /play pick another", sanitizeText(lob.Now), pos, pause), w)
 	out := []string{title.Render(line)}
 	if inv := inviteLine(m.invite, m.inviteAlt); inv != "" {
 		out = append(out, dim.Render(fitWidth(inv, w)))
@@ -1571,8 +1741,17 @@ func inviteHost(addr string) string {
 	if i := strings.Index(host, "://"); i >= 0 {
 		host = host[i+3:]
 	}
+	if i := strings.IndexByte(host, '/'); i >= 0 {
+		host = host[:i]
+	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		return h
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	if net.ParseIP(host) != nil {
+		return host // bare IPv6 literal without port (e.g. ::1)
 	}
 	if i := strings.Index(host, ":"); i >= 0 {
 		host = host[:i]
@@ -1619,12 +1798,17 @@ func (m Model) sysWidth() int {
 }
 
 // padCut pads a (possibly styled) string to exactly w visible columns,
-// hard-truncating from the right when over-wide (wrapped lines fit, so
-// the truncation path only hits pathological unbreakables).
+// ANSI-safely truncating from the right when over-wide so escape sequences
+// are never sliced mid-sequence or left unclosed across box borders.
 func padCut(s string, w int) string {
-	for lipgloss.Width(s) > w {
-		_, sz := utf8.DecodeLastRuneInString(s)
-		s = s[:len(s)-sz]
+	if w <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) > w {
+		s = ansi.Truncate(s, w, "")
+		if strings.Contains(s, "\x1b[") && !strings.HasSuffix(s, "\x1b[0m") && !strings.HasSuffix(s, "\x1b[m") {
+			s += "\x1b[0m"
+		}
 	}
 	return s + strings.Repeat(" ", max(0, w-lipgloss.Width(s)))
 }
@@ -1739,7 +1923,7 @@ func (m Model) vibePanel(w int) []string {
 }
 
 func (m Model) nowPlayingLines(w int) []string {
-	name := m.now
+	name := sanitizeText(m.now)
 	if name == "" {
 		name = "— nothing playing"
 	}
@@ -1789,7 +1973,7 @@ func (m Model) nowPlayingLines(w int) []string {
 				// anything, so the chip must not blame a human (m2-S2)
 				chip += " " + stallMark
 			case m.st.PausedBy != "":
-				chip += " by " + m.st.PausedBy // the room named the actor
+				chip += " by " + sanitizeText(m.st.PausedBy) // the room named the actor
 			}
 			stats = append(stats, pausedStyle.Render(chip))
 		} else {
@@ -1799,7 +1983,7 @@ func (m Model) nowPlayingLines(w int) []string {
 			// PERSONAL: the subtitle track is local (never posted, never
 			// synced) — it only tells the viewer what is on screen
 			ss := lipgloss.NewStyle().Foreground(lipgloss.Color("45"))
-			stats = append(stats, ss.Render(fmt.Sprintf("⊞ you: sub %s [j in mpv]", m.st.Sub)))
+			stats = append(stats, ss.Render(fmt.Sprintf("⊞ you: sub %s [j in mpv]", sanitizeText(m.st.Sub))))
 		}
 		if m.st.Stale { // no heartbeat from the room: say so instead of pretending
 			// (neutral wording: our own link may be the broken one — A5 W9.
@@ -1829,15 +2013,17 @@ func (m Model) watcherLines() []string {
 	if m.master {
 		role = "you · master"
 	}
-	out := []string{"• " + nickStyle(m.nick).Render(m.nick) + dim.Render(" ("+role+")")}
+	self := sanitizeText(m.nick)
+	out := []string{"• " + nickStyle(self).Render(self) + dim.Render(" ("+role+")")}
 	if len(m.peers) == 0 {
 		out = append(out, dim.Render("○ waiting for follower…"))
 	}
 	for _, p := range m.sortedPeers() {
-		out = append(out, "• "+nickStyle(p).Render(p))
+		sp := sanitizeText(p)
+		out = append(out, "• "+nickStyle(sp).Render(sp))
 	}
 	for _, g := range m.gone {
-		out = append(out, dim.Render("• "+g+" (offline)"))
+		out = append(out, dim.Render("• "+sanitizeText(g)+" (offline)"))
 	}
 	return out
 }
@@ -1869,7 +2055,7 @@ func (m Model) queueLines(n int) []string {
 	}
 	out := make([]string, 0, n)
 	for i := 0; i < shown; i++ {
-		out = append(out, fmt.Sprintf("%d. %s", i+1, m.queue[i]))
+		out = append(out, fmt.Sprintf("%d. %s", i+1, sanitizeText(m.queue[i])))
 	}
 	if shown < len(m.queue) {
 		out = append(out, dim.Render(fmt.Sprintf("… +%d more", len(m.queue)-shown)))
@@ -1889,17 +2075,18 @@ func padLines(lines []string, n int) []string {
 // band under the header, then WATCHERS/QUEUE/SYSTEM on the left and the
 // conversation with the input box on the right. A hotkey bar closes.
 // chatBase is the dashboard chat box height without the menu: the rows
-// the left column leaves to the conversation.
+// the right column leaves to the conversation.
 func (m Model) chatBase() int {
 	// the L1 lobby card rides above the MESSAGE input in the dashboard:
 	// its rows come out of the chat viewport, the frame never overflows
-	return max(4, m.height-3-7-m.vibeH()-3-2-m.lobbyCardH())
+	return max(1, m.height-3-7-m.vibeH()-3-2-m.lobbyCardH())
 }
 
 // chatBoxH is the dashboard chat box height: the base minus the rows
-// the open menu borrows (the chat never drops below 4 rows).
+// the open menu borrows (menuBudget caps borrowing so chat never drops
+// below 4 rows because of the menu).
 func (m Model) chatBoxH() int {
-	return max(4, m.chatBase()-m.menuBudget())
+	return max(1, m.chatBase()-m.menuBudget())
 }
 
 func (m Model) dashView() string {
@@ -1907,6 +2094,9 @@ func (m Model) dashView() string {
 	avail := m.height - 3 // header + gap + hotbar
 	chatH := m.chatBoxH()
 	vp := m.vp
+	if m.helpOpen {
+		vp = m.helpVp
+	}
 	vp.Width, vp.Height = m.chatWidth(), chatH // the CHAT box's inner width: a line that ends here is never cut by box()
 
 	budget := avail - 7 // left-column rows under the band
@@ -1983,7 +2173,11 @@ func (m Model) dashView() string {
 	// card's rows out of the CHAT viewport, so nothing overflows.
 	msg = append(m.lobbyLines(rightW-4), msg...)
 	msg = append(msg, m.menuLines(rightW-4)...) // Tab completion menu, when open
-	right := box(rightW, "CHAT", "", strings.Split(vp.View(), "\n"), bordChat)
+	paneTitle := "CHAT"
+	if m.helpOpen {
+		paneTitle = "KEYS" // the pane shows what it is (UI-1)
+	}
+	right := box(rightW, paneTitle, "", strings.Split(vp.View(), "\n"), bordChat)
 	if m.vibeH() > 0 {
 		// the equalizer border follows the state, like the band's: the
 		// paused amber is the same one the bars wear
@@ -2018,7 +2212,10 @@ func (m Model) dashView() string {
 			keyStyle.Render("[ctrl+shift+←/→]") + hue("6").Render(fmt.Sprintf(" ±%.0fs · ", seekStepBig)) +
 			keyStyle.Render("[ctrl+p]") + hue("141").Render(" files · ") +
 			keyStyle.Render("[F1 keys]") + hue("252").Render("")
-	if m.mode == modePick {
+	if m.helpOpen {
+		// the keys pane owns the keys: the row must say what they do there
+		hotbar = dim.Render(m.helpHint())
+	} else if m.mode == modePick {
 		// the picker owns the keys: the hotbar's shortcuts are dead
 		// there, so the row must tell the truth instead (F4)
 		hotbar = dim.Render(m.pickControls())
@@ -2078,9 +2275,10 @@ func (m Model) menuLines(w int) []string {
 	return out
 }
 
-// vibeH: the equalizer drops out on short screens — chat survives first.
+// vibeH: the equalizer drops out on short screens (or when the L1 lobby
+// card needs the rows) — chat survives first and the frame never overflows.
 func (m Model) vibeH() int {
-	if m.height < 29 || m.zen {
+	if m.zen || m.height-15-10-m.lobbyCardH() < 4 {
 		return 0
 	}
 	return 10
@@ -2114,6 +2312,9 @@ func (m Model) View() string {
 	}
 	cw, vh, showBar, showSys, showFooter := m.layout()
 	vp := m.vp // sized copies: View must not depend on Update having run first
+	if m.helpOpen {
+		vp = m.helpVp
+	}
 	vp.Width, vp.Height = cw, vh
 	sysVp := m.sysVp
 	sysVp.Width, sysVp.Height = cw, 2
@@ -2331,12 +2532,13 @@ func chatLabel(nick string, maxW int) string {
 // row is dimmed, so it carries no other color (an inner reset would end the
 // dim mid-row).
 func chatHeader(e entry, cw int, right, faded bool) string {
-	label := chatLabel(e.nick, max(1, cw-2*chatIndent-6)) // "HH:MM " + label must fit the text columns
+	nick := sanitizeText(e.nick)
+	label := chatLabel(nick, max(1, cw-2*chatIndent-6)) // "HH:MM " + label must fit the text columns
 	var head string
 	if faded { // no inner color: a reset would end the dim mid-row
 		head = e.at.Format("15:04") + " " + label
 	} else {
-		head = timeStyle.Render(e.at.Format("15:04")) + " " + nickStyle(e.nick).Render(label) // the color follows the real nick, also when it is cut
+		head = timeStyle.Render(e.at.Format("15:04")) + " " + nickStyle(nick).Render(label) // the color follows the real nick, also when it is cut
 	}
 	if right {
 		head = hugRight(head, cw-chatIndent)
@@ -2354,7 +2556,8 @@ func chatHeader(e entry, cw int, right, faded bool) string {
 // every row of the side carries its rail at the same column — whatever the
 // message's length — and a right-side row's text ends just before the gap.
 func chatBodies(e entry, cw int, right, faded bool) []string {
-	rows := wrapIndented(e.text, cw-chatIndent, 0, "")
+	nick := sanitizeText(e.nick)
+	rows := wrapIndented(sanitizeText(e.text), cw-chatIndent, 0, "")
 	for i, r := range rows {
 		switch {
 		case faded && right:
@@ -2362,9 +2565,9 @@ func chatBodies(e entry, cw int, right, faded bool) []string {
 		case faded:
 			rows[i] = dim.Render(railLeft + " " + r)
 		case right:
-			rows[i] = hugRight(r, cw-chatIndent) + " " + nickStyle(e.nick).Render(railRight)
+			rows[i] = hugRight(r, cw-chatIndent) + " " + nickStyle(nick).Render(railRight)
 		default:
-			rows[i] = nickStyle(e.nick).Render(railLeft) + " " + r
+			rows[i] = nickStyle(nick).Render(railLeft) + " " + r
 		}
 	}
 	return rows
@@ -2479,12 +2682,13 @@ func (m Model) pickControls() string {
 	return "up/down move · " + enter + " · q queue · esc cancel · F1 keys"
 }
 
-// helpLines is the F1 overlay content: the passive keys sheet. It lists
-// every global key (the new F5 ones included) plus the picker's controls;
-// while it is up the TUI keeps working normally.
+// helpLines is the F1 keys sheet: every global key (the F5 ones
+// included) plus the picker's controls. While the sheet is up it owns
+// navigation and confirmation; the playback hotkeys and typing keep
+// working over the chat input.
 func (m Model) helpLines() []string {
 	out := []string{
-		title.Render("KEYS") + dim.Render("  F1/esc closes — every other key keeps working"),
+		title.Render("KEYS") + dim.Render("  ↑/↓ pgup/pgdn home/end scroll · F1/esc closes"),
 		"",
 		title.Render("playback"),
 		"ctrl+space or alt+p  play/pause (the room hears it)",
@@ -2512,6 +2716,63 @@ func (m Model) helpLines() []string {
 	return out
 }
 
+// ansiSeq matches an SGR escape: a styled sheet row is folded as plain
+// text and re-styled per resulting row.
+var ansiSeq = regexp.MustCompile("\x1b\\[[0-9;:?]*m")
+
+// helpRows is the keys sheet folded to the pane's width in display columns:
+// a row that would be cut at the pane edge continues on the next row,
+// aligned under its description column, and a styled row keeps its style.
+func (m Model) helpRows(w int) []string {
+	out := make([]string, 0, 40)
+	for _, l := range m.helpLines() {
+		text := ansiSeq.ReplaceAllString(l, "")
+		if lipgloss.Width(text) <= w {
+			out = append(out, l)
+			continue
+		}
+		col := helpHang(text) // byte offset of the description column (0 for a single-column row)
+		st := rowStyle(l)
+		// a single-column row folds under a short indent; multi-byte arrow
+		// glyphs in the key column use display width, not byte length
+		indent := max(2, lipgloss.Width(text[:col]))
+		for _, r := range wrapIndented(text[col:], w, indent, text[:col]) {
+			out = append(out, st.Render(r))
+		}
+	}
+	return out
+}
+
+// helpHang is a sheet row's description column: the text after its key
+// column (the first run of two or more spaces); 0 for a single-column row.
+func helpHang(s string) int {
+	i := strings.Index(s, "  ")
+	if i < 4 {
+		return 0
+	}
+	return len(s) - len(strings.TrimLeft(s[i:], " "))
+}
+
+// rowStyle is the one style a styled sheet row wears (title or dim), read
+// from its SGR prefix; a plain row gets no style.
+func rowStyle(l string) lipgloss.Style {
+	head := func(s string) string {
+		if strings.HasPrefix(s, "\x1b[") {
+			if i := strings.Index(s, "m"); i > 0 {
+				return s[:i+1]
+			}
+		}
+		return ""
+	}
+	switch head(l) {
+	case head(dim.Render("x")):
+		return dim
+	case head(title.Render("x")):
+		return title
+	}
+	return lipgloss.NewStyle()
+}
+
 func (m Model) pickLines() []string {
 	// The footer must say what the keys DO in this mode: the picker is
 	// honest about its controls (F4).
@@ -2524,10 +2785,11 @@ func (m Model) pickLines() []string {
 		out = append(out, dim.Render("(no files / loading…)"))
 	}
 	for i, f := range m.pickItems {
+		sf := sanitizeText(f)
 		if i == m.pickCursor {
-			out = append(out, pickCur.Render(" ▸ "+f+" "))
+			out = append(out, pickCur.Render(" ▸ "+sf+" "))
 		} else {
-			out = append(out, "   "+f)
+			out = append(out, "   "+sf)
 		}
 	}
 	return out
@@ -2597,7 +2859,7 @@ func (m Model) nowChip(budget int) string {
 	}
 	// the title must never grow the row past the frame: a long file name
 	// would push the header off the terminal
-	return style.Render(icon) + " " + fitWidth(m.now, budget-2)
+	return style.Render(icon) + " " + fitWidth(sanitizeText(m.now), budget-2)
 }
 
 func (m Model) clockChip() string {
@@ -2702,7 +2964,7 @@ func (m Model) queuePreview() string {
 		if i == 2 {
 			break
 		}
-		parts = append(parts, fmt.Sprintf("%d. %s", i+1, q))
+		parts = append(parts, fmt.Sprintf("%d. %s", i+1, sanitizeText(q)))
 	}
 	s := dim.Render("next ") + strings.Join(parts, " · ")
 	if len(m.queue) > 2 {
@@ -2762,8 +3024,12 @@ func orDash(s string) string {
 // plus a count. A 25-file queue would otherwise wrap over a dozen lines
 // and swallow the whole system tail.
 func queueStr(q []string) string {
-	if len(q) <= 3 {
-		return "[" + strings.Join(q, ", ") + "]"
+	clean := make([]string, 0, min(3, len(q)))
+	for i := 0; i < len(q) && i < 3; i++ {
+		clean = append(clean, sanitizeText(q[i]))
 	}
-	return "[" + strings.Join(q[:3], ", ") + fmt.Sprintf(" (+%d)", len(q)-3) + "]"
+	if len(q) <= 3 {
+		return "[" + strings.Join(clean, ", ") + "]"
+	}
+	return "[" + strings.Join(clean, ", ") + fmt.Sprintf(" (+%d)", len(q)-3) + "]"
 }
