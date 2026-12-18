@@ -4,7 +4,7 @@
 
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, mkdirSync, symlinkSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -206,7 +206,7 @@ await scenario('[P1-3] pause snapshots elapsed time and play does not add paused
   const s = await startServer(['a.mkv']);
   try {
     assert.equal((await post(s.base, { type: 'load', from: 'm', name: 'a.mkv' })).status, 204);
-    assert.equal((await post(s.base, { type: 'position', from: 'm', t: 100, p: false })).status, 204);
+    assert.equal((await post(s.base, { type: 'position', from: 'm', t: 100, p: false, file: 'a.mkv' })).status, 204);
     await sleep(600); // ~0.6s playing
     assert.equal((await post(s.base, { type: 'pause', from: 'm' })).status, 204);
     await sleep(1600); // 1.6s spent PAUSED with no heartbeats
@@ -381,6 +381,106 @@ await scenario('[P1-7] unregistered chat returns 409; stale enqueue and wrong-fi
     assert.equal((await (await fetch(`${s.base}/health`)).json()).queueLen, 1);
 
     obs.close();
+  } finally {
+    await s.stop();
+  }
+});
+
+// 8. F-S1 (cross-review R2): list()/listSubs() list only servable entries
+await scenario('[P1-8] /files, /subs and /library hide directories and escaping symlinks; the poison is not loadable, enqueueable or restored', async () => {
+  let s = await startServer(['a.mkv', 'b.mkv']);
+  try {
+    mkdirSync(join(s.dir, 'dir.mkv'));
+    symlinkSync('/etc/passwd', join(s.dir, 'evil.mkv')); // escapes VIDEOS: 404 on /v/
+    symlinkSync(join(s.dir, 'a.mkv'), join(s.dir, 'alias.mkv')); // in-dir: servable
+    writeFileSync(join(s.dir, 'a.tr.srt'), 'sub');
+    mkdirSync(join(s.dir, 'dir.srt'));
+    const files = await (await fetch(`${s.base}/files`)).json();
+    assert.deepEqual(files, ['a.mkv', 'alias.mkv', 'b.mkv'], `files = ${JSON.stringify(files)}`);
+    const subs = await (await fetch(`${s.base}/subs`)).json();
+    assert.deepEqual(subs, ['a.tr.srt'], `subs = ${JSON.stringify(subs)}`);
+    const lib = await (await fetch(`${s.base}/library`)).json();
+    assert.deepEqual(lib.map((x) => x.name), ['a.mkv', 'alias.mkv', 'b.mkv'], `library = ${JSON.stringify(lib)}`);
+
+    const obs = rawSse(s.base, 'obs', 'Obs');
+    await waitUntil(() => obs.events.some((e) => e.type === 'hello'), 3000, 'hello');
+    for (const name of ['evil.mkv', 'dir.mkv']) {
+      assert.equal((await post(s.base, { type: 'load', from: 'obs', name })).status, 204);
+      assert.equal((await post(s.base, { type: 'enqueue', from: 'obs', name })).status, 204);
+      await sleep(100);
+      const h = await (await fetch(`${s.base}/health`)).json();
+      assert.equal(h.now, null, `${name} was loaded`);
+      assert.equal(h.queueLen, 0, `${name} was enqueued`);
+    }
+    obs.close();
+  } finally {
+    await s.stop();
+  }
+  // a persisted poison is not restored either: the room comes back idle
+  const dir2 = mkdtempSync(join(tmpdir(), 'wp-p1-poison-'));
+  symlinkSync('/etc/passwd', join(dir2, 'evil.mkv'));
+  mkdirSync(join(dir2, 'dir.mkv'));
+  s = await startServer(['a.mkv', 'b.mkv'], {
+    dir: dir2,
+    rawState: JSON.stringify({ now: 'evil.mkv', pos: 3, paused: false, queue: ['dir.mkv', 'b.mkv'] }),
+  });
+  try {
+    const h = await (await fetch(`${s.base}/health`)).json();
+    assert.equal(h.now, null, `restored the poison now=${h.now}`);
+    assert.equal(h.queueLen, 1, `restored a non-servable queue entry: ${h.queueLen}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+// 9. F-S2 (cross-review R2, DECIDED): the file-less position path stays relayed and is logged
+await scenario('[P1-9] a file-less position is relayed (decided legacy path) and logged; a non-owner file-matching position is not relayed', async () => {
+  const s = await startServer(['a.mkv', 'b.mkv']);
+  try {
+    const obs = rawSse(s.base, 'obs', 'Obs');
+    await waitUntil(() => obs.events.some((e) => e.type === 'hello'), 3000, 'hello');
+    assert.equal((await post(s.base, { type: 'load', from: 'm', name: 'a.mkv' })).status, 204);
+    const positions = () => obs.events.filter((e) => e.type === 'position');
+
+    // file-less: relayed (first heartbeat claims the clock) and LOGGED — the decision is visible, not silent
+    assert.equal((await post(s.base, { type: 'position', from: 'old', t: 999, p: false })).status, 204);
+    await waitUntil(() => positions().some((e) => e.from === 'old' && e.t === 999), 3000, 'file-less position relayed');
+    assert.ok(/file-less position from "old" relayed/.test(s.out()), 'the file-less position was not logged');
+    assert.ok(!obs.events.some((e) => e.type === 'notice' && /moved on/.test(e.text)), 'a file-less position must not emit the moved-on notice');
+
+    // another id's file-matching position: not the owner -> one impostor notice, nothing relayed
+    assert.equal((await post(s.base, { type: 'position', from: 'm', t: 5, p: true, file: 'a.mkv' })).status, 204);
+    await waitUntil(() => obs.events.some((e) => e.type === 'notice' && /two masters/.test(e.text)), 3000, 'impostor notice');
+    assert.equal(positions().filter((e) => e.from === 'm').length, 0, 'a non-owner position was relayed');
+    const h = await firstHello(s.base, 'joiner');
+    assert.ok(h.pos >= 999 && h.pos < 1005, `hello.pos = ${h.pos}: the owner's position did not land`);
+    obs.close();
+  } finally {
+    await s.stop();
+  }
+});
+
+// 10. F-S4 (cross-review R2): a forged POST-only id flood cannot relay one notice per id
+await scenario('[P1-10] 70 forged impostor ids relay one room-wide notice; a connected second master still gets its own', async () => {
+  const s = await startServer(['a.mkv', 'b.mkv'], { env: { CLAIM_FRESH_MS: '60000' } });
+  try {
+    const obs = rawSse(s.base, 'obs', 'Obs');
+    const m2 = rawSse(s.base, 'm2', 'Second');
+    await waitUntil(() => obs.events.some((e) => e.type === 'hello'), 3000, 'hello');
+    assert.equal((await post(s.base, { type: 'load', from: 'm1', name: 'a.mkv' })).status, 204);
+    assert.equal((await post(s.base, { type: 'position', from: 'm1', t: 1, p: false, file: 'a.mkv' })).status, 204);
+    for (let i = 0; i < 70; i++) {
+      assert.equal((await post(s.base, { type: 'position', from: `forged-${i}`, t: 999, p: false, file: 'a.mkv' })).status, 204);
+    }
+    assert.equal((await post(s.base, { type: 'position', from: 'm2', t: 999, p: false, file: 'a.mkv' })).status, 204);
+    await sleep(300);
+    const heard = obs.events.filter((e) => e.type === 'notice' && /two masters/.test(e.text));
+    assert.equal(heard.length, 1, `the room heard ${heard.length} two-masters notices, want 1`);
+    assert.ok(m2.events.some((e) => e.type === 'notice' && e.from === 'm2' && /two masters/.test(e.text)), 'the connected second master did not get its own notice');
+    const h = await firstHello(s.base, 'joiner');
+    assert.ok(h.pos < 5, `hello.pos = ${h.pos}: a forged position poisoned the room`);
+    obs.close();
+    m2.close();
   } finally {
     await s.stop();
   }

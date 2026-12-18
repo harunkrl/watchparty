@@ -134,14 +134,20 @@ await scenario('[w1-3] stale claim released silently, fresh claim preserved', as
     await post(s.base, { type: 'position', from: 'm2', t: 50, p: false });
     await waitUntil(() => positions(w.events).some((e) => e.t === 50), 3000, 'takeover heartbeat relayed');
     assert.equal(twoMasterNotices(w.events).length, 1, 'stale takeover must be silent (no new notice)');
-    // the OLD owner returning is now the impostor: one notice, dropped
+    // the OLD owner returning is now the impostor: noticed (on its OWN
+    // connection — the room-wide notice is rate-limited to one per 10s,
+    // F-S4), dropped
+    const m1 = rawSse(s.base, 'm1', 'm1'); // a returning master is connected
+    await sleep(150);
     await post(s.base, { type: 'position', from: 'm1', t: 123, p: false });
-    await waitUntil(() => twoMasterNotices(w.events).length === 2, 3000, 'old-owner impostor notice');
+    await waitUntil(() => m1.events.some((e) => e.type === 'notice' && e.from === 'm1' && e.text.includes('two masters')), 3000, 'old-owner impostor notice');
+    assert.equal(twoMasterNotices(w.events).length, 1, 'the room was flooded with a second two-masters notice inside the window');
     await sleep(250);
     assert.ok(!positions(w.events).some((e) => e.t === 123), 'old owner heartbeat relayed after takeover');
     // the new owner keeps the clock
     await post(s.base, { type: 'position', from: 'm2', t: 51, p: false });
     await waitUntil(() => positions(w.events).some((e) => e.t === 51), 3000, 'successor keeps posting');
+    m1.close();
     w.close();
   } finally {
     await s.stop();
@@ -362,7 +368,11 @@ await scenario('[P3-1] wrong-file posts do not refresh claimAt', async () => {
 // impostor: hitting the cap CLEARS the set (clear-on-full), so the 65th id
 // still gets its one-time notice and can self-demote. Observable via a
 // replayed ghost id: after the clear it is unknown again -> noticed twice.
-await scenario('[A5-3] impostorSeen bounded, clear-on-full', async () => {
+// [A5-3] impostorSeen is bounded (cap-and-clear). F-S4: the room-wide
+// notice is rate-limited to one per 10s — a forged POST-only id flood no
+// longer relays one notice per id — while the named impostor always hears
+// it on its own connection, so a connected one is never stranded.
+await scenario('[A5-3] impostorSeen bounded, clear-on-full; the room hears a flood once, a connected impostor still hears its own', async () => {
   const s = startServer(['a.mkv']);
   try {
     await waitReady(s.base);
@@ -372,12 +382,17 @@ await scenario('[A5-3] impostorSeen bounded, clear-on-full', async () => {
     await sleep(150);
     for (let i = 0; i < 70; i++) await post(s.base, { type: 'position', from: `ghost${i}`, t: 2, p: false });
     await sleep(300);
-    assert.equal(twoMasterNotices(w.events).length, 70,
-      `impostor notices: ${twoMasterNotices(w.events).length}, want one per id (cap cleared mid-run)`);
-    await post(s.base, { type: 'position', from: 'ghost0', t: 2, p: false }); // wiped by the clear -> noticed again
-    await sleep(300);
-    assert.equal(twoMasterNotices(w.events).length, 71,
-      `clear-on-full did not happen (ghost0 stayed known): ${twoMasterNotices(w.events).length}`);
+    assert.equal(twoMasterNotices(w.events).length, 1,
+      `room-wide notices: ${twoMasterNotices(w.events).length}, want 1 per 10s window (F-S4)`);
+    // clear-on-full happened: ghost0 was wiped -> a CONNECTED ghost0 posting
+    // again is noticed again, on its own connection, without flooding the room
+    const g0 = rawSse(s.base, 'ghost0', 'ghost0');
+    await sleep(150);
+    await post(s.base, { type: 'position', from: 'ghost0', t: 2, p: false });
+    await waitUntil(() => g0.events.some((e) => e.type === 'notice' && e.from === 'ghost0' && e.text.includes('two masters')), 3000,
+      'clear-on-full did not happen (ghost0 stayed known)');
+    assert.equal(twoMasterNotices(w.events).length, 1, 'the connected impostor notice flooded the room');
+    g0.close();
     w.close();
   } finally {
     await s.stop();

@@ -55,8 +55,22 @@ const natural = new Intl.Collator('en', { numeric: true }).compare;
 // null (NOT []) on failure: callers distinguish "empty dir" from "cannot
 // read" (I-3) — the HTTP listings map null to [], advanceQueue keeps the
 // queue on a transient read failure instead of wiping it
+// F-S1 (cross-review R2): only SERVABLE entries are listed — the same
+// realpath-containment + regular-file test /v and /sub apply. A directory
+// or an escaping symlink named *.mkv used to be listed, loadable, enqueued
+// and persisted, then 404'd on /v/ and wedged the room (hello kept handing
+// out the poison; a restart restored it from state.json).
+const servable = (name) => {
+  try {
+    const real = fs.realpathSync(path.resolve(VIDEOS, name));
+    const base = realBase || (realBase = fs.realpathSync(VIDEOS));
+    return real.startsWith(base + path.sep) && fs.statSync(real).isFile();
+  } catch {
+    return false; // dangling symlink, vanished mid-list, unreadable: not servable
+  }
+};
 const list = () => {
-  try { return fs.readdirSync(VIDEOS).filter((f) => VIDEO_RE.test(f)).sort(natural); }
+  try { return fs.readdirSync(VIDEOS).filter((f) => VIDEO_RE.test(f) && servable(f)).sort(natural); }
   catch (e) { console.error(`watchparty: videos dir unreadable (${e.message})`); return null; }
 };
 // R8: subtitle siblings (movie.tr.srt, movie.es.srt, ...) live next to the
@@ -64,7 +78,7 @@ const list = () => {
 // locally — subtitle choice never enters the sync layer
 const SUB_RE = /\.(srt|ass|ssa|vtt)$/i;
 const listSubs = () => {
-  try { return fs.readdirSync(VIDEOS).filter((f) => SUB_RE.test(f)).sort(natural); }
+  try { return fs.readdirSync(VIDEOS).filter((f) => SUB_RE.test(f) && servable(f)).sort(natural); }
   catch { return []; } // same dir condition as list(); its warning covers both
 };
 
@@ -346,6 +360,10 @@ const CLAIM_FRESH_MS = parseNumEnv('CLAIM_FRESH_MS', 45000, { min: 0 });
 let clockOwner = null; // client id of the current master
 let claimAt = -Infinity; // mono() of the owner's last position post
 const impostorSeen = new Set();
+// F-S4 (cross-review R2): the room hears the two-masters notice at most
+// once per window — every forged POST-only id is new to the Set, so a
+// flood used to relay one notice per id (the cap-clear at 64 re-armed it)
+let lastImpostorNotice = -Infinity;
 // M1-A: is the current claim STALE (owner silent past CLAIM_FRESH_MS)?
 // Read-only on purpose: hello/ended only OBSERVE staleness — only a
 // competing position post may release the claim (isClockOwner), so an
@@ -370,7 +388,7 @@ function isClockOwner(from) {
     // stranded silently (master-2 review, P3-3)
     if (impostorSeen.size >= 64) impostorSeen.clear();
     impostorSeen.add(from);
-    broadcast({
+    const notice = {
       type: 'notice',
       // raw ids: named clients demote themselves to follower on this field
       // (never clean it — the client compares it to its own id)
@@ -378,7 +396,17 @@ function isClockOwner(from) {
       // w1-2: the text fallbacks embed client-supplied ids — same trust
       // boundary as the cmd trace, no raw ANSI/OSC may reach a TUI
       text: `two masters: ${nickById.get(clockOwner) || clean(clockOwner, 32)} owns the clock; ignoring ${nickById.get(from) || clean(from, 32)}`,
-    });
+    };
+    // outside the cooldown the named impostor still hears it on its OWN
+    // connection (that is what demotes a connected second master); a
+    // forged id has no connection, so a flood stays silent
+    if (mono() - lastImpostorNotice > 10000) {
+      lastImpostorNotice = mono();
+      broadcast(notice);
+    } else {
+      const res = [...listeners].find(([, id]) => id === from)?.[0];
+      if (res) sseWrite(res, `data: ${JSON.stringify(notice)}\n\n`);
+    }
   }
   return false;
 }
@@ -389,6 +417,20 @@ let lastQueueNotice = -Infinity;
 // F3: cooldown for the old-file "the room moved on" notice — the stale
 // master posts every ~2s, so a tight cooldown would spam the room
 let lastMovedOnNotice = -Infinity;
+// F-S2: rate limit for the file-less position log line (operator visibility)
+let lastFilelessLog = -Infinity;
+// F-S2 (cross-review R2, decided): a position without `file` cannot be
+// film-checked (wrongFile's blind spot). Every client since v1.5.1 (#49a)
+// sends it, so the stale-master case is covered; the file-less path stays
+// RELAYED — the wire contract makes `file` optional on positions (11 test
+// suites' protocol probes rely on it), and a forged POST-only id has no
+// more power than any connected member under dual control. Logged, rate-
+// limited, so the operator can see it. See HANDOFF.md.
+function logFilelessPosition(cmd) {
+  if (typeof cmd.file === 'string' || mono() - lastFilelessLog <= 10000) return;
+  lastFilelessLog = mono();
+  console.error(`watchparty: file-less position from "${clean(cmd.from, 32)}" relayed (legacy client or forged post; no film check possible)`);
+}
 
 // advanceQueue is the shared body of ended/skip: promote the next queued
 // file for everyone.
@@ -690,6 +732,9 @@ function handleCmd(cmd) {
     }
     case 'position':
       if (typeof cmd.t !== 'number' || !Number.isFinite(cmd.t) || cmd.t < 0) break; // same trust boundary as seek
+      // F-S2 (cross-review R2, decided): see logFilelessPosition — the
+      // file-less path stays relayed, logged for operator visibility
+      logFilelessPosition(cmd);
       if (!isClockOwner(cmd.from)) break;
       state.pos = cmd.t;
       state.paused = !!cmd.p;
