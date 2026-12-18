@@ -385,7 +385,9 @@ function isClockOwner(from) {
     // A5-3: forged POST-only ids would grow this Set without bound — at the
     // cap, CLEAR it: bounded memory, and a legitimate 65th impostor still
     // gets its one-time notice (and can self-demote) instead of being
-    // stranded silently (master-2 review, P3-3)
+    // stranded silently (master-2 review, P3-3). F-S4 (R2): the ROOM-wide
+    // copy is rate-limited to 1/10s; the named impostor's own connection
+    // always gets it — clear-on-full re-arms the unicast, not the room flood.
     if (impostorSeen.size >= 64) impostorSeen.clear();
     impostorSeen.add(from);
     const notice = {

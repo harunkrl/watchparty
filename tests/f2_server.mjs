@@ -367,10 +367,10 @@ await scenario('[P3-1] wrong-file posts do not refresh claimAt', async () => {
 // [A5-3] impostorSeen must stay BOUNDED but never strand a legitimate
 // impostor: hitting the cap CLEARS the set (clear-on-full), so the 65th id
 // still gets its one-time notice and can self-demote. Observable via a
-// replayed ghost id: after the clear it is unknown again -> noticed twice.
-// [A5-3] impostorSeen is bounded (cap-and-clear). F-S4: the room-wide
-// notice is rate-limited to one per 10s — a forged POST-only id flood no
-// longer relays one notice per id — while the named impostor always hears
+// replayed ghost id: after the clear it is unknown again -> noticed again.
+// F-S4: the room-wide notice is rate-limited to one per 10s — a forged
+// POST-only id flood no longer relays one notice per id — while the named
+// impostor always hears
 // it on its own connection, so a connected one is never stranded.
 await scenario('[A5-3] impostorSeen bounded, clear-on-full; the room hears a flood once, a connected impostor still hears its own', async () => {
   const s = startServer(['a.mkv']);
