@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -168,14 +169,29 @@ func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onCo
 		wcancel()
 		<-done
 	}()
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
+	// F-S3 (cross-review R2): a line over maxSSELine is drained and skipped
+	// instead of ending the stream — the 1 MiB scanner cap turned one
+	// oversized line (hostile or buggy peer) into an endless reconnect loop
+	// with the room deaf to every later event in between.
+	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	alive := func() { // any byte of a line (incl. `: ping` keepalives) is proof of life
 		select {
-		case reset <- struct{}{}: // any line (incl. `: ping` keepalives) is proof of life
+		case reset <- struct{}{}:
 		default:
 		}
-		line := sc.Text()
+	}
+	for {
+		line, err := readSSELine(br, maxSSELine, alive)
+		if err != nil {
+			switch {
+			case errors.Is(err, errLineTooLong):
+				continue // skipped, not a reconnect
+			case errors.Is(err, io.EOF):
+				return io.ErrUnexpectedEOF // the server closed the stream: the outer loop re-dials
+			default:
+				return err
+			}
+		}
 		if strings.HasPrefix(line, ":") { // SSE comment: server keepalive ping
 			continue
 		}
@@ -202,13 +218,57 @@ func (c *Client) Stream(ctx context.Context, nick string, out chan<- Event, onCo
 			return ctx.Err()
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return err
+}
+
+// maxSSELine bounds one SSE line. The server's own lines stay far below it
+// (chat text is cleaned to 500 bytes); the cap exists so a hostile or buggy
+// peer cannot make the client allocate without bound.
+const maxSSELine = 8 << 20
+
+// errLineTooLong reports a line that exceeded the cap: it was drained and
+// skipped, the stream stays usable.
+var errLineTooLong = errors.New("room: oversized SSE line skipped")
+
+// readSSELine returns the next line without its newline, calling progress
+// on every buffered chunk so the read-idle watchdog sees a slow long line
+// as proof of life. A line longer than max is drained and reported as
+// errLineTooLong; io.EOF means the server closed the stream.
+func readSSELine(br *bufio.Reader, max int, progress func()) (string, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if progress != nil && len(frag) > 0 {
+			progress()
+		}
+		buf = append(buf, frag...)
+		if len(buf) > max {
+			return "", drainLine(br, progress) // over the cap: swallow the rest
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(buf), "\r\n"), nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+}
+
+// drainLine swallows the rest of an oversized line and reports it.
+func drainLine(br *bufio.Reader, progress func()) error {
+	for {
+		frag, err := br.ReadSlice('\n')
+		if progress != nil && len(frag) > 0 {
+			progress()
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		return errLineTooLong
 	}
-	return io.ErrUnexpectedEOF
 }
 
 // Post sends one command to /cmd with our id attached (client.py parity:
