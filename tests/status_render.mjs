@@ -330,13 +330,27 @@ try {
   }, 45000, 'the queue advanced to b.mp4');
   log(`the queue advanced to ${bPath}`);
 
+  // mpv flips `path` the moment loadfile is issued; the TUI paints the load
+  // a few ms later (frame tick + PTY relay). Async-pin law (#85): poll the
+  // PAINT with a deadline instead of reading once — the single read raced
+  // the paint and failed about half the runs on a loaded box.
+  const paintedB = await waitUntil(() => {
+    const t = flat(readFrom(outFile, fromGap));
+    return t.includes('│ ▶ b.mp4') ? t : null;
+  }, 5000, 'the TUI painted b.mp4');
+
   // the honest gap: between the load event and the new file's first poll,
-  // the TUI must have painted "no position yet" — not the old film's clock
-  const gapTail = flat(readFrom(outFile, fromGap));
+  // the TUI must paint "no position yet" — never the old film's clock under
+  // the new name. The one legit exception: b.mp4's first sample landed inside
+  // the same 16 ms frame window, so the first b.mp4 frame already carries
+  // b.mp4's own fresh position (under 5 s) — no stale clock was ever shown.
+  const firstB = paintedB.slice(paintedB.indexOf('│ ▶ b.mp4'));
+  const bar = /(\d+):(\d\d) █/.exec(firstB.slice(0, 2500)); // the band's bar row: elapsed + drawn bar
+  const staleClock = bar && Number(bar[1]) * 60 + Number(bar[2]) >= 5;
   assert.ok(
-    gapTail.includes('no position yet'),
+    firstB.includes('no position yet') || !staleClock,
     `the load-to-first-poll gap did not paint the honest blank (a stale clock/bar survived the file change)\n` +
-      `--- gap frames ---\n${gapTail.slice(-1200)}`
+      `--- first b.mp4 frame ---\n${firstB.slice(0, 1200)}`
   );
   log('the load gap painted the honest blank (no stale clock)');
 
