@@ -82,30 +82,42 @@ func TestBarePlayOpensThePickerInPlayMode(t *testing.T) {
 	}
 	m = upd(t, m, filesMsg{files: []string{"a.mkv"}})
 	m = upd(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !contains(logTexts(m.log), "> opening a.mkv…") {
+		t.Fatalf("enter did not start opening: %v", logTexts(m.log))
+	}
+	m = upd(t, m, loadedMsg{name: "a.mkv"})
 	if !contains(logTexts(m.log), "> playing a.mkv") {
-		t.Fatalf("enter did not play: %v", logTexts(m.log))
+		t.Fatalf("loadedMsg did not log playing: %v", logTexts(m.log))
 	}
 }
 
 // With an argument both verbs keep their direct behaviour.
 func TestPlayAndQueueWithArgumentStayDirect(t *testing.T) {
 	m := New("ada", nil, nil, false, nil)
-	m.files = []string{"a.mkv"}
+	m.files = []string{"a.mkv", "b.mkv"}
 	m.input.SetValue("/play a.mkv")
 	m = upd(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.mode == modePick {
 		t.Fatal("/play <file> opened the picker instead of playing")
 	}
-	if !contains(logTexts(m.log), "> playing a.mkv") {
-		t.Fatalf("/play <file> did not play: %v", logTexts(m.log))
+	if !contains(logTexts(m.log), "> opening a.mkv…") {
+		t.Fatalf("/play <file> did not start opening: %v", logTexts(m.log))
 	}
-	m.input.SetValue("/queue a.mkv")
+	m = upd(t, m, loadedMsg{name: "a.mkv"})
+	if !contains(logTexts(m.log), "> playing a.mkv") {
+		t.Fatalf("/play <file> loadedMsg did not play: %v", logTexts(m.log))
+	}
+	m.input.SetValue("/queue b.mkv")
 	m = upd(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.mode == modePick {
 		t.Fatal("/queue <file> opened the picker instead of enqueueing")
 	}
-	if !contains(logTexts(m.log), "> queued a.mkv") {
-		t.Fatalf("/queue <file> did not enqueue: %v", logTexts(m.log))
+	if !contains(logTexts(m.log), "> queuing b.mkv…") {
+		t.Fatalf("/queue <file> did not start queuing: %v", logTexts(m.log))
+	}
+	m = upd(t, m, enqueuedMsg{name: "b.mkv"})
+	if !contains(logTexts(m.log), "> queued b.mkv") {
+		t.Fatalf("/queue <file> enqueuedMsg did not enqueue: %v", logTexts(m.log))
 	}
 }
 

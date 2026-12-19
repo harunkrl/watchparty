@@ -295,7 +295,7 @@ func TestHelpBlocksHiddenPicker(t *testing.T) {
 			{Type: tea.KeyRunes, Runes: []rune{'k'}}, {Type: tea.KeyRunes, Runes: []rune{'q'}}, {Type: tea.KeyEnter}}
 		for _, k := range keys {
 			m2, c := updCmd(t, m, k)
-			if hit := mentions(m2.log, "playing", "queued"); m2.mode != modePick || m2.pickCursor != 0 || !m2.helpOpen || c != nil || hit != "" {
+			if hit := mentions(m2.log, "opening", "playing", "queuing", "queued"); m2.mode != modePick || m2.pickCursor != 0 || !m2.helpOpen || c != nil || hit != "" {
 				t.Errorf("%dx%d: %q reached the hidden picker (mode=%v cursor=%d help=%v cmd=%v log=%q)",
 					wh[0], wh[1], k.String(), m2.mode == modePick, m2.pickCursor, m2.helpOpen, c != nil, hit)
 			}
@@ -308,9 +308,9 @@ func TestHelpBlocksHiddenPicker(t *testing.T) {
 		if pane := mainPane(m); !strings.Contains(pane, "Alpha.mkv") || !strings.Contains(pane, "Beta.mkv") {
 			t.Errorf("%dx%d: the picker is not visible after escape:\n%s", wh[0], wh[1], pane)
 		}
-		m2, c := updCmd(t, m, key(tea.KeyEnter)) // visible again: enter plays the selection, as before
-		if m2.mode != modeInput || c == nil || mentions(m2.log, "> playing Alpha.mkv") == "" {
-			t.Errorf("%dx%d: enter on the visible picker did not play Alpha.mkv (mode=%v cmd=%v)", wh[0], wh[1], m2.mode == modeInput, c != nil)
+		m2, c := updCmd(t, m, key(tea.KeyEnter)) // visible again: enter starts opening the selection
+		if m2.mode != modeInput || c == nil || mentions(m2.log, "> opening Alpha.mkv…") == "" {
+			t.Errorf("%dx%d: enter on the visible picker did not open Alpha.mkv (mode=%v cmd=%v)", wh[0], wh[1], m2.mode == modeInput, c != nil)
 		}
 	}
 }

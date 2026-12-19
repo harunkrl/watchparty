@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.11.0 — hardened rooms, toggleable panes, and clearer UI
+
+- server (security & stability): hardened URL/Range/FD lifecycle, strict
+  canonical wire type gates, browser Origin/Content-Type checks, DNS-rebinding
+  `Host` guard (`ALLOWED_HOSTS` / `INVITE_HOST`), servable-only media/subtitle
+  listings, windowed two-masters notices, atomic/validated persistence, and
+  configurable `MAX_QUEUE` (default 500) and `MAX_LISTENERS` (default 64) caps
+- server (invite): `INVITE_HOST` now overrides the advertised `hello` invite
+  address in addition to permitting that `Host` header
+- client (sync & mpv): bounded 8 MiB `bufio.Reader` SSE loop that skips
+  oversized lines without dropping the stream, `ResponseHeaderTimeout` and
+  clean-EOF handling, remote-seek snapshot clamping, unified load/retry state,
+  bounded IPC `AttachSub` and startup stderr capture, `Engine.Close()`, and
+  Windows `last-server.txt` rename retries
+- client (ui): toggleable TUI panes via `F2` and `/panel`, scrollable `F1`
+  keys sheet with strict visible-pane ownership, reserved lobby action row
+  with `unknown` missing position and deduplicated invite, shared health/play
+  status hierarchy across dashboard/stacked/movie modes (suppressing stale drift),
+  explicit picker loading/empty/error-retry states with `/` filter and `/sub`
+  Tab completion, lossless chat word wrapping, and honest async action feedback
+
 ## v1.10.3 — clearer chat for two
 
 - client (ui): in a two-person room, your messages sit on the right and

@@ -179,10 +179,18 @@ type Model struct {
 	durCache      map[string]float64 // known file durations: a reload paints the bar instantly
 	lostAt        time.Time          // when the connection dropped (reconnect delta)
 	mode          mode
-	pickItems     []string
+	pickRaw       []string // unfiltered server files for the open picker
+	pickItems     []string // visible (filtered) files in the picker
 	pickCursor    int
 	pickAct       pickAction      // what enter does in the picker: play or enqueue
+	pickLoading   bool            // true while fetchFiles is in flight for the picker
+	pickErr       string          // non-empty when the picker's file load failed
+	pickFilter    string          // local filename filter query inside the picker
+	pickFiltering bool            // true while typing the picker's / filter
 	panelCursor   int             // cursor row inside the F2 / /panel overlay
+	subsFor       string          // video name subsCache belongs to
+	subsCache     []string        // last fetched sidecar subtitles for /sub completion
+	pendingQueue  map[string]bool // in-flight enqueue requests (prevents duplicate posts)
 	hist          []string        // input history, newest last
 	histIdx       int             // -1 = live editing
 	draft         string          // saved while browsing history
@@ -279,7 +287,14 @@ type ReconnectingMsg struct {
 	Try   int // reconnect attempt number (1-based)
 }
 type EngineLogMsg struct{ Line string } // engine log line (stderr writes would corrupt the frame)
-type errMsg struct{ err error }
+type errMsg struct {
+	action string
+	err    error
+}
+type enqueuedMsg struct {
+	name string
+	err  error
+}
 type filesMsg struct {
 	files []string
 	err   error
@@ -293,9 +308,25 @@ type durationMsg struct {            // mpv duration for the file named below
 func postEvent(api *room.Client, ev room.Event) tea.Cmd {
 	return func() tea.Msg {
 		if err := api.Post(ev); err != nil {
-			return errMsg{err}
+			return errMsg{err: err}
 		}
 		return nil
+	}
+}
+
+func postChat(api *room.Client, nick, text string) tea.Cmd {
+	preview := fitWidth(sanitizeText(text), 24)
+	return func() tea.Msg {
+		if err := api.Post(room.Event{Type: "chat", Nick: nick, Text: text}); err != nil {
+			return errMsg{action: fmt.Sprintf("send %q", preview), err: err}
+		}
+		return nil
+	}
+}
+
+func enqueueFile(api *room.Client, name string) tea.Cmd {
+	return func() tea.Msg {
+		return enqueuedMsg{name: name, err: api.Post(room.Event{Type: "enqueue", Name: name})}
 	}
 }
 
@@ -308,18 +339,18 @@ func playFile(pl *mpv.Player, api *room.Client, engine *sync.Engine, name string
 	return func() tea.Msg {
 		if engine != nil && engine.Player != nil {
 			if err := engine.Play(name); err != nil {
-				return errMsg{err}
+				return errMsg{action: "play " + name, err: err}
 			}
 			return loadedMsg{name}
 		}
 		if _, err := pl.StartLoad(name); err != nil {
-			return errMsg{err}
+			return errMsg{action: "play " + name, err: err}
 		}
 		if engine != nil {
 			engine.OwnLoad(name)
 		}
 		if err := api.Post(room.Event{Type: "load", Name: name}); err != nil {
-			return errMsg{err}
+			return errMsg{action: "play " + name, err: err}
 		}
 		return loadedMsg{name}
 	}
@@ -534,6 +565,8 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 			return m.failf("the room moved to %s — /sub %s cancelled", m.now, msg.name)
 		}
 		if msg.name == "" {
+			m.subsFor = msg.video
+			m.subsCache = append([]string(nil), msg.subs...)
 			if len(msg.subs) == 0 {
 				return m.logf("> no sidecar subtitles for %s", msg.video), nil
 			}
@@ -543,6 +576,8 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		m.subsFor = msg.video
+		m.subsCache = append([]string(nil), msg.subs...)
 		if !slices.Contains(msg.subs, msg.name) {
 			return m.failf("no such subtitle for %s (try bare /sub)", msg.video)
 		}
@@ -559,22 +594,34 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 		}
 		return m.logf("> sub %s attached (j switches tracks in the player window)", msg.name), nil
 	case filesMsg:
+		m.pickLoading = false
 		if msg.err != nil {
 			m.lastErr = msg.err.Error()
+			if m.mode == modePick {
+				m.pickErr = msg.err.Error()
+				return m.logf("> files: %s", msg.err), nil
+			}
 			return m.logf("> err: %s", msg.err), nil
 		}
+		m.pickErr = ""
 		m.files = msg.files // cache even outside pick mode (typo guard)
 		if m.mode == modePick {
-			m.pickItems = msg.files
-			if m.pickCursor >= len(m.pickItems) {
-				m.pickCursor = max(0, len(m.pickItems)-1)
-			}
-			return m, nil
+			m.pickRaw = msg.files
+			return m.applyPickFilter(), nil
 		}
 		for _, f := range msg.files {
 			m = m.logf("  %s", f)
 		}
+	case enqueuedMsg:
+		delete(m.pendingQueue, msg.name)
+		if msg.err != nil {
+			return m.failf("queue %s failed: %v", msg.name, msg.err)
+		}
+		return m.logf("> queued %s", msg.name), nil
 	case errMsg:
+		if msg.action != "" {
+			return m.failf("%s failed: %v", msg.action, msg.err)
+		}
 		m.lastErr = msg.err.Error()
 		return m.logf("> err: %s", msg.err), nil
 	case ReconnectingMsg:
@@ -596,6 +643,11 @@ func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 	case MpvExitedMsg:
 		return m.logEngine("> mpv exited or stopped talking - restart the client"), tea.Quit
 	case loadedMsg: // the server never echoes our own load back to us
+		if m.engine == nil || m.engine.Player == nil {
+			// When engine.Play ran with a player, engine already logged "> playing <name>"
+			// on StartLoad success; log here on completion for fallback/test paths.
+			m = m.logf("> playing %s", msg.name)
+		}
 		if msg.name != m.now {
 			var c tea.Cmd
 			m, c = m.setFile(msg.name)
@@ -811,15 +863,86 @@ func (m Model) openPicker(act pickAction) (Model, tea.Cmd) {
 	m.mode = modePick
 	m.pickAct = act
 	m.pickCursor = 0
+	m.pickRaw = nil
 	m.pickItems = nil
+	m.pickLoading = true
+	m.pickErr = ""
+	m.pickFilter = ""
+	m.pickFiltering = false
 	return m, fetchFiles(m.api)
 }
 
+func (m Model) applyPickFilter() Model {
+	base := m.pickRaw
+	if base == nil && m.pickFilter == "" {
+		base = m.pickItems
+	}
+	if m.pickFilter == "" {
+		m.pickItems = append([]string(nil), base...)
+	} else {
+		q := strings.ToLower(m.pickFilter)
+		var out []string
+		for _, f := range base {
+			if strings.Contains(strings.ToLower(f), q) {
+				out = append(out, f)
+			}
+		}
+		m.pickItems = out
+	}
+	if m.pickCursor >= len(m.pickItems) {
+		m.pickCursor = max(0, len(m.pickItems)-1)
+	}
+	return m
+}
+
 // pickKeys handles the cursor list: arrows/j/k move, enter does what the
-// picker was opened for (play or queue), esc backs. F1 opens the keys pane
-// over it: while that pane is up helpKeys owns every key (esc closes the
-// pane first — the picker stays open, untouched).
+// picker was opened for (play or queue), / filters, r refreshes, esc backs.
+// F1 opens the keys pane over it: while that pane is up helpKeys owns every
+// key (esc closes the pane first — the picker stays open, untouched).
 func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
+	if m.pickFiltering {
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "f1":
+			return m.openHelp()
+		case "f2":
+			return m.openPanels()
+		case "esc":
+			m.pickFiltering = false
+			m.pickFilter = ""
+			return m.applyPickFilter(), nil
+		case "enter":
+			m.pickFiltering = false
+			return m, nil
+		case "up":
+			m.pickCursor = max(0, m.pickCursor-1)
+			return m, nil
+		case "down":
+			if m.pickCursor < len(m.pickItems)-1 {
+				m.pickCursor++
+			}
+			return m, nil
+		case "backspace", "ctrl+h":
+			if r := []rune(m.pickFilter); len(r) > 0 {
+				m.pickFilter = string(r[:len(r)-1])
+				return m.applyPickFilter(), nil
+			}
+			return m, nil
+		default:
+			if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
+				if m.pickRaw == nil && len(m.pickItems) > 0 {
+					m.pickRaw = append([]string(nil), m.pickItems...)
+				}
+				m.pickFilter += string(msg.Runes)
+				if msg.Type == tea.KeySpace && len(msg.Runes) == 0 {
+					m.pickFilter += " "
+				}
+				return m.applyPickFilter(), nil
+			}
+		}
+		return m, nil
+	}
 	switch msg.String() {
 	case "f1":
 		return m.openHelp()
@@ -827,6 +950,13 @@ func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m.openPanels()
 	case "ctrl+c": // the picker owns the keys, but ctrl+c must always quit
 		return m, tea.Quit
+	case "/":
+		if m.pickRaw == nil && len(m.pickItems) > 0 {
+			m.pickRaw = append([]string(nil), m.pickItems...)
+		}
+		m.pickFiltering = true
+	case "r":
+		return m.openPicker(m.pickAct)
 	case "up", "k":
 		m.pickCursor = max(0, m.pickCursor-1)
 	case "down", "j":
@@ -840,7 +970,7 @@ func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 			if m.pickAct == pickActQueue {
 				return m.enqueue(name)
 			}
-			m = m.logf("> playing %s", name)
+			m = m.logf("> opening %s…", name)
 			return m, playFile(m.player, m.api, m.engine, name)
 		}
 	case "q": // the queue shortcut: it enqueues in both modes
@@ -849,6 +979,10 @@ func (m Model) pickKeys(msg tea.KeyMsg) (Model, tea.Cmd) {
 			return m.enqueue(m.pickItems[m.pickCursor])
 		}
 	case "esc":
+		if m.pickFilter != "" {
+			m.pickFilter = ""
+			return m.applyPickFilter(), nil
+		}
 		m.mode = modeInput
 	}
 	return m, nil
@@ -991,6 +1125,14 @@ func (m Model) candidatesFor(v string) (items []compItem, isFile bool, verb, wor
 		}
 		return items, true, verbPart, word
 	}
+	if verbPart == "sub" && m.now != "" && m.subsFor == m.now {
+		for _, s := range m.subsCache {
+			if strings.HasPrefix(s, word) {
+				items = append(items, compItem{text: s})
+			}
+		}
+		return items, true, verbPart, word
+	}
 	if verbPart == "panel" || verbPart == "pane" || verbPart == "panels" || verbPart == "view" {
 		for _, opt := range []string{"now", "watchers", "queue", "system", "eq", "chat", "show", "hide", "reset", "all"} {
 			if strings.HasPrefix(opt, strings.ToLower(word)) {
@@ -1119,7 +1261,7 @@ func (m Model) seekRoom(t float64) tea.Cmd {
 }
 
 // enqueue mirrors the server's enqueue conditions for instant feedback;
-// on success its queue broadcast confirms (it reaches us too).
+// on success enqueuedMsg and the room's queue broadcast confirm it.
 func (m Model) enqueue(name string) (Model, tea.Cmd) {
 	if name == m.now {
 		return m.failf("%s is already playing", name)
@@ -1129,11 +1271,18 @@ func (m Model) enqueue(name string) (Model, tea.Cmd) {
 			return m.failf("%s is already queued", name)
 		}
 	}
+	if m.pendingQueue[name] {
+		return m.failf("%s is already being queued", name)
+	}
 	if !m.knownFile(name) {
 		return m.failf("no such file: %s (try /list)", name)
 	}
-	m = m.logf("> queued %s", name)
-	return m, postEvent(m.api, room.Event{Type: "enqueue", Name: name})
+	if m.pendingQueue == nil {
+		m.pendingQueue = map[string]bool{}
+	}
+	m.pendingQueue[name] = true
+	m = m.logf("> queuing %s…", name)
+	return m, enqueueFile(m.api, name)
 }
 
 // failf reports a rejected input: red on the input row (where the user
@@ -1184,7 +1333,7 @@ func (m Model) submit() (Model, tea.Cmd) {
 		}
 		// local echo: the server never reflects our own chat back
 		m = m.logOwn(line)
-		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: line})
+		return m, postChat(m.api, m.nick, line)
 	}
 	return m.dispatch(line)
 }
@@ -1201,7 +1350,7 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 			return m.failf("chat too long (max %d chars)", cmd.ChatMaxLen)
 		}
 		m = m.logOwn(body)
-		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: body})
+		return m, postChat(m.api, m.nick, body)
 	}
 	// Bare /play and bare /queue open the picker in the matching mode
 	// (F4): the queue action must be discoverable without knowing the
@@ -1237,19 +1386,26 @@ func (m Model) dispatch(line string) (Model, tea.Cmd) {
 	case cmd.Chat:
 		// local echo: the server never reflects our own chat back
 		m = m.logOwn(c.Arg)
-		return m, postEvent(m.api, room.Event{Type: "chat", Nick: m.nick, Text: c.Arg})
+		return m, postChat(m.api, m.nick, c.Arg)
 	case cmd.List, cmd.Pick: // /list opens the picker too: a 2-line system strip is no place for a file dump
 		return m.openPicker(pickActPlay)
 	case cmd.Invite: // L1 §6: re-print the hello's stored address (visible refusal when none)
 		if line := inviteLine(m.invite, m.inviteAlt); line != "" {
-			return m.logf("> %s", line), nil
+			m = m.logf("> %s", line)
+			if m.inviteAlt != "" {
+				l1, l2 := inviteLabel(m.invite), inviteLabel(m.inviteAlt)
+				if l1 != "" || l2 != "" {
+					m = m.logf("  primary: %s %s · alt: %s %s", sanitizeText(m.invite), l1, sanitizeText(m.inviteAlt), l2)
+				}
+			}
+			return m, nil
 		}
 		return m.failf("no invite address yet — waiting for the server hello")
 	case cmd.Play:
 		if !m.knownFile(c.Arg) {
 			return m.failf("no such file: %s (try /list)", c.Arg)
 		}
-		m = m.logf("> playing %s", c.Arg) // local; own load broadcast is echo-filtered
+		m = m.logf("> opening %s…", c.Arg) // local; completion logs/updates on loadedMsg
 		return m, playFile(m.player, m.api, m.engine, c.Arg)
 	case cmd.Queue:
 		return m.enqueue(c.Arg)
@@ -1515,10 +1671,14 @@ func (m Model) syncViewport() Model {
 	}
 	if m.mode == modePick {
 		m.vp.SetContent(strings.Join(m.pickLines(), "\n"))
-		if m.pickCursor < m.vp.YOffset {
-			m.vp.SetYOffset(m.pickCursor)
-		} else if m.pickCursor >= m.vp.YOffset+m.vp.Height {
-			m.vp.SetYOffset(m.pickCursor - m.vp.Height + 1)
+		curRow := 1 + m.pickCursor
+		if m.pickFiltering || m.pickFilter != "" {
+			curRow++
+		}
+		if curRow < m.vp.YOffset {
+			m.vp.SetYOffset(curRow)
+		} else if curRow >= m.vp.YOffset+m.vp.Height {
+			m.vp.SetYOffset(curRow - m.vp.Height + 1)
 		}
 	} else if m.mode == modePanels {
 		m.vp.SetContent(strings.Join(m.panelLines(), "\n"))
@@ -1709,10 +1869,14 @@ func inviteLine(invite, alt string) string {
 }
 
 // inviteLines is the empty-chat placeholder: the one thing a first-time
-// host needs is the address to send the other side. The server's hello
-// carries its own reachable address (and optionally a second one); our
-// API base is the fallback. Two addresses are labeled by their network.
+// host needs is the address to send the other side. When a lobby card is
+// already showing the invite below, avoid repeating the same URL here;
+// otherwise show the server's address(es), labeled by network when two exist.
 func (m Model) inviteLines() string {
+	if m.st != nil && m.st.Lobby != nil && m.invite != "" {
+		return dim.Render("no messages yet — resume below or /invite for addresses") + "\n" +
+			dim.Render("(everything you type here goes to the room as chat)")
+	}
 	var addrs []string
 	if m.invite != "" {
 		addrs = append(addrs, m.invite)
@@ -1759,13 +1923,15 @@ func (m Model) lobbyCardH() int {
 // engine holds a lobby, directly above the input row — the chat stays
 // fully live and scrollable, the card never covers it (chat-first law).
 // REAL DATA ONLY: the file name as the server knows it, the lobby's
-// position and pause flag, the stored invite address.
+// position (or "unknown" when missing) and pause flag, and the primary
+// invite address. Action hints are reserved BEFORE fitting the title so
+// long filenames can never push enter-resume / /play off screen (UI-2).
 func (m Model) lobbyLines(w int) []string {
 	if m.st == nil || m.st.Lobby == nil {
 		return nil
 	}
 	lob := m.st.Lobby
-	pos := "0:00"
+	pos := "unknown"
 	if lob.Pos != nil {
 		pos = clockStr(*lob.Pos)
 	}
@@ -1773,9 +1939,26 @@ func (m Model) lobbyLines(w int) []string {
 	if lob.Paused {
 		pause = " ⏸"
 	}
-	line := fitWidth(fmt.Sprintf("last watched: %s · %s%s — enter resume · /play pick another", sanitizeText(lob.Now), pos, pause), w)
+	prefix := "last watched: "
+	meta := " · " + pos + pause
+	actions := " — enter resume · /play pick another"
+	nameBudget := w - lipgloss.Width(prefix) - lipgloss.Width(meta) - lipgloss.Width(actions)
+	if nameBudget < 6 {
+		actions = " — enter resume · /play"
+		nameBudget = w - lipgloss.Width(prefix) - lipgloss.Width(meta) - lipgloss.Width(actions)
+	}
+	name := sanitizeText(lob.Now)
+	if nameBudget > 0 {
+		name = fitWidth(name, nameBudget)
+	} else {
+		name = ""
+	}
+	line := fitWidth(prefix+name+meta+actions, w)
 	out := []string{title.Render(line)}
-	if inv := inviteLine(m.invite, m.inviteAlt); inv != "" {
+	if inv := inviteLine(m.invite, ""); inv != "" {
+		if label := inviteLabel(m.invite); label != "" && lipgloss.Width(inv)+1+lipgloss.Width(label) <= w {
+			inv += " " + label
+		}
 		out = append(out, dim.Render(fitWidth(inv, w)))
 	}
 	return out
@@ -2011,10 +2194,62 @@ func (m Model) vibePanel(w int) []string {
 	return lines
 }
 
+// unhealthy reports whether the room sync clock is currently unavailable
+// (lost/reconnecting SSE stream or stale master heartbeat); live drift must
+// not be shown while unhealthy (UI-2).
+func (m Model) unhealthy() bool {
+	return m.conn == "lost" || m.conn == "reconnecting" || (m.st != nil && m.st.Stale)
+}
+
+// syncHealthText returns the primary connection/clock warning and its style
+// using neutral wording that never guesses which side's link failed.
+func (m Model) syncHealthText() (string, lipgloss.Style) {
+	switch {
+	case m.conn == "lost":
+		return "⚠ lost", errStyle
+	case m.conn == "reconnecting":
+		return fmt.Sprintf("⚠ retry %d (%ds)", m.retry, m.retryDelay), errStyle
+	case m.st != nil && m.st.Stale:
+		return "⚠ no room heartbeat", pausedStyle
+	default:
+		return "", dim
+	}
+}
+
+// playStateText returns the shared playback state label and style used across
+// dashboard, stacked, and movie modes (UI-2).
+func (m Model) playStateText() (string, lipgloss.Style) {
+	if m.st == nil || m.st.Pos == nil {
+		switch {
+		case m.now != "":
+			return "⧗ opening", dim
+		case m.st != nil && m.st.Lobby != nil:
+			return "⏸ lobby", pausedStyle
+		default:
+			return "— idle", dim
+		}
+	}
+	if m.roomPaused() {
+		chip := "⏸ paused"
+		switch {
+		case m.st.Mechanical:
+			chip += " " + stallMark
+		case m.st.PausedBy != "":
+			chip += " by " + sanitizeText(m.st.PausedBy)
+		}
+		return chip, pausedStyle
+	}
+	return "▶ playing", playingStyle
+}
+
 func (m Model) nowPlayingLines(w int) []string {
 	name := sanitizeText(m.now)
 	if name == "" {
-		name = "— nothing playing"
+		if m.st != nil && m.st.Lobby != nil {
+			name = "— idle (last watched ready)"
+		} else {
+			name = "— nothing playing"
+		}
 	}
 	icon, style := "▶", playingStyle
 	if m.roomPaused() {
@@ -2024,21 +2259,26 @@ func (m Model) nowPlayingLines(w int) []string {
 	if bar == "" {
 		bar = dim.Render("no position yet")
 	}
-	// stat row: one hue per fact, icons ride the segment color. Drift stays
-	// state-colored (green/amber/red) — the one genuinely semantic signal.
+	// Shared status hierarchy (UI-2): connection/stale warning first, then
+	// playback state, then clock/drift (only when healthy), then diagnostics.
 	var stats []string
+	if hText, hStyle := m.syncHealthText(); hText != "" {
+		stats = append(stats, hStyle.Render(hText))
+	}
 	if m.st != nil && m.st.Pos != nil {
-		if m.master {
-			clk := lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
-			stats = append(stats, clk.Render("◷ clock: master (reference)"))
-		} else if m.st.Room {
-			ds := lipgloss.NewStyle().Foreground(lipgloss.Color(driftColor(m.st.Drift)))
-			stats = append(stats, ds.Render(driftChip(m.st.Drift)))
-		} else {
-			// F9 R1: no snapshot → no drift number exists; fabricating
-			// "+0.0s" was a lie. The honest alone-indicator instead.
-			as := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-			stats = append(stats, as.Render("alone — no room"))
+		pText, pStyle := m.playStateText()
+		stats = append(stats, pStyle.Render(pText))
+		if !m.unhealthy() {
+			if m.master {
+				clk := lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
+				stats = append(stats, clk.Render("◷ clock: master (reference)"))
+			} else if m.st.Room {
+				ds := lipgloss.NewStyle().Foreground(lipgloss.Color(driftColor(m.st.Drift)))
+				stats = append(stats, ds.Render(driftChip(m.st.Drift)))
+			} else {
+				as := lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+				stats = append(stats, as.Render("alone — no room"))
+			}
 		}
 		if m.st.Cache > 0 {
 			bs := lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
@@ -2054,33 +2294,15 @@ func (m Model) nowPlayingLines(w int) []string {
 		if m.st.Muted { // mpv reports the mute flag: the volume number alone would lie
 			stats = append(stats, pausedStyle.Render("♪ muted"))
 		}
-		if m.roomPaused() {
-			chip := "⏸ paused"
-			switch {
-			case m.st.Mechanical:
-				// a stall on the other side's link: nobody pressed
-				// anything, so the chip must not blame a human (m2-S2)
-				chip += " " + stallMark
-			case m.st.PausedBy != "":
-				chip += " by " + sanitizeText(m.st.PausedBy) // the room named the actor
-			}
-			stats = append(stats, pausedStyle.Render(chip))
-		} else {
-			stats = append(stats, playingStyle.Render("▶ playing"))
-		}
 		if m.st.Sub != "" {
 			// PERSONAL: the subtitle track is local (never posted, never
 			// synced) — it only tells the viewer what is on screen
 			ss := lipgloss.NewStyle().Foreground(lipgloss.Color("45"))
 			stats = append(stats, ss.Render(fmt.Sprintf("⊞ you: sub %s [j in mpv]", sanitizeText(m.st.Sub))))
 		}
-		if m.st.Stale { // no heartbeat from the room: say so instead of pretending
-			// (neutral wording: our own link may be the broken one — A5 W9.
-			// F6 D1: "waiting for the master" states what WE do, not a
-			// diagnosis we cannot make — the client's own link can be the
-			// broken one, so "master gone" would be an unfounded claim.)
-			stats = append(stats, pausedStyle.Render("⚠ no room heartbeat — waiting for the master"))
-		}
+	} else if m.now != "" || (m.st != nil && m.st.Lobby != nil) {
+		pText, pStyle := m.playStateText()
+		stats = append(stats, pStyle.Render(pText))
 	}
 	// a blank row above and below the bar: the position reads calmer
 	return []string{style.Render(icon) + " " + name, "", bar, "", strings.Join(stats, statLbl.Render(" · "))}
@@ -2712,13 +2934,60 @@ func chatHeader(e entry, cw int, right, faded bool) string {
 	return head
 }
 
+// wrapChat wraps chat text to width without dropping runes on oversized words
+// (e.g. long URLs or unbroken tokens): words exceeding width break across lines
+// at display-width rune boundaries instead of truncating with an ellipsis.
+func wrapChat(text string, width int) []string {
+	if width < wrapFloor {
+		width = wrapFloor
+	}
+	var out []string
+	line, lw := "", 0
+	flush := func() {
+		out = append(out, strings.TrimRight(line, " "))
+		line, lw = "", 0
+	}
+	for _, word := range strings.Fields(text) {
+		ww := lipgloss.Width(word)
+		if lw > 0 && lw+1+ww <= width {
+			line += " " + word
+			lw += 1 + ww
+			continue
+		}
+		if lw > 0 {
+			flush()
+		}
+		for lipgloss.Width(word) > width {
+			var chunk strings.Builder
+			cw := 0
+			cutBytes := 0
+			for i, r := range word {
+				rw := lipgloss.Width(string(r))
+				if cutBytes > 0 && cw+rw > width {
+					break
+				}
+				chunk.WriteRune(r)
+				cw += rw
+				cutBytes = i + utf8.RuneLen(r)
+			}
+			out = append(out, chunk.String())
+			word = word[cutBytes:]
+		}
+		line, lw = word, lipgloss.Width(word)
+	}
+	if line != "" || len(out) == 0 {
+		out = append(out, strings.TrimRight(line, " "))
+	}
+	return out
+}
+
 // chatBodies wraps one message into body rows of a side. The rail and its
-// gap are reserved BEFORE wrapping (wrapIndented keeps its semantics), so
-// every row of the side carries its rail at the same column — whatever the
-// message's length — and a right-side row's text ends just before the gap.
+// gap are reserved BEFORE wrapping, so every row of the side carries its
+// rail at the same column — whatever the message's length — and a right-side
+// row's text ends just before the gap.
 func chatBodies(e entry, cw int, right, faded bool) []string {
 	nick := sanitizeText(e.nick)
-	rows := wrapIndented(sanitizeText(e.text), cw-chatIndent, 0, "")
+	rows := wrapChat(sanitizeText(e.text), cw-chatIndent)
 	for i, r := range rows {
 		switch {
 		case faded && right:
@@ -2836,11 +3105,14 @@ func wrapIndented(text string, width, indent int, first string) []string {
 // the current mode (F4). The dashboard hotbar shows it while the picker
 // is open — the hotbar's shortcuts are dead there.
 func (m Model) pickControls() string {
+	if m.pickFiltering {
+		return "type to filter · ↑/↓ move · enter done · esc clear"
+	}
 	enter := "enter play"
 	if m.pickAct == pickActQueue {
 		enter = "enter enqueue"
 	}
-	return "up/down move · " + enter + " · q queue · esc cancel · F1 keys"
+	return "↑/↓ move · " + enter + " · q queue · / filter · r retry · esc cancel · F1 keys"
 }
 
 // helpLines is the F1 keys sheet: every global key (the F5 ones
@@ -2943,15 +3215,33 @@ func (m Model) pickLines() []string {
 		head = "queue a film"
 	}
 	out := []string{title.Render(head) + dim.Render("  "+m.pickControls())}
-	if len(m.pickItems) == 0 {
-		out = append(out, dim.Render("(no files / loading…)"))
+	if m.pickFiltering || m.pickFilter != "" {
+		cursor := ""
+		if m.pickFiltering {
+			cursor = "_"
+		}
+		out = append(out, dim.Render("filter: ")+title.Render(sanitizeText(m.pickFilter)+cursor))
 	}
-	for i, f := range m.pickItems {
-		sf := sanitizeText(f)
-		if i == m.pickCursor {
-			out = append(out, pickCur.Render(" ▸ "+sf+" "))
+	switch {
+	case m.pickLoading:
+		out = append(out, dim.Render("loading files…"))
+	case m.pickErr != "":
+		out = append(out, errStyle.Render("could not load files: "+sanitizeText(m.pickErr)))
+		out = append(out, dim.Render("press r to retry · esc cancel"))
+	case len(m.pickItems) == 0:
+		if m.pickFilter != "" {
+			out = append(out, dim.Render("(no matches for filter — esc to clear)"))
 		} else {
-			out = append(out, "   "+sf)
+			out = append(out, dim.Render("(no videos on server — press r to refresh)"))
+		}
+	default:
+		for i, f := range m.pickItems {
+			sf := sanitizeText(f)
+			if i == m.pickCursor {
+				out = append(out, pickCur.Render(" ▸ "+sf+" "))
+			} else {
+				out = append(out, "   "+sf)
+			}
 		}
 	}
 	return out
@@ -2979,7 +3269,8 @@ func (m Model) headerLines(cw int) (string, string) {
 		role = "master"
 	}
 	if m.zen {
-		return joinLR(m.nowChip(cw-lipgloss.Width(m.zenSyncChip())-1), m.zenSyncChip(), cw), ""
+		z := m.zenSyncChip()
+		return joinLR(m.nowChip(max(8, cw-lipgloss.Width(z)-1)), z, cw), ""
 	}
 	l1 := joinLR(roleStyle[role].Render("watchparty "+role), m.connChip(), cw)
 	l2 := joinLR(m.nowChip(cw-lipgloss.Width(m.clockChip())-1), m.clockChip(), cw)
@@ -3013,7 +3304,10 @@ func (m Model) nowChip(budget int) string {
 		if m.st != nil && m.st.Pos != nil {
 			return dim.Render("—") // playing, but the title is not known yet
 		}
-		return dim.Render("— nothing playing")
+		if m.st != nil && m.st.Lobby != nil {
+			return dim.Render(fitWidth("— idle (last watched ready)", budget))
+		}
+		return dim.Render(fitWidth("— nothing playing", budget))
 	}
 	icon, style := "▶", playingStyle
 	if m.roomPaused() {
@@ -3035,27 +3329,40 @@ func (m Model) clockChip() string {
 	return dim.Render(clock)
 }
 
-// zenSyncChip is the movie-night header's right side: time left in the
-// film plus the drift chip (state-colored — the one semantic signal).
-// The file itself is the left side of that row.
+// zenSyncChip is the movie-night header's right side using the shared status
+// hierarchy (UI-2): connection/stale warning first, then paused/opening state,
+// then remaining time, then clock/drift (only when healthy), then local sub.
 func (m Model) zenSyncChip() string {
-	if m.st == nil || m.st.Pos == nil {
-		return ""
-	}
 	var parts []string
+	if hText, hStyle := m.syncHealthText(); hText != "" {
+		parts = append(parts, hStyle.Render(hText))
+	}
+	if m.st == nil || m.st.Pos == nil {
+		if m.now != "" || (m.st != nil && m.st.Lobby != nil) {
+			pText, pStyle := m.playStateText()
+			parts = append(parts, pStyle.Render(pText))
+		}
+		return strings.Join(parts, dim.Render(" · "))
+	}
+	if m.roomPaused() {
+		pText, pStyle := m.playStateText()
+		parts = append(parts, pStyle.Render(pText))
+	}
 	if m.duration > 0 {
 		parts = append(parts, dim.Render("-"+clockStr(max(0, m.duration-*m.st.Pos))+" left"))
 	}
 	if m.st.Sub != "" { // personal: the local subtitle track
-		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("45")).Render("⊞ "+m.st.Sub))
+		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("45")).Render("⊞ "+sanitizeText(m.st.Sub)))
 	}
-	if m.master {
-		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Render("◷ master clock"))
-	} else if m.st.Room {
-		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(driftColor(m.st.Drift))).
-			Render(driftChip(m.st.Drift)))
-	} else { // F9 R1: alone — the drift chip would be fabricated data
-		parts = append(parts, dim.Render("alone — no room"))
+	if !m.unhealthy() {
+		if m.master {
+			parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("6")).Render("◷ master clock"))
+		} else if m.st.Room {
+			parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(driftColor(m.st.Drift))).
+				Render(driftChip(m.st.Drift)))
+		} else { // F9 R1: alone — the drift chip would be fabricated data
+			parts = append(parts, dim.Render("alone — no room"))
+		}
 	}
 	return strings.Join(parts, dim.Render(" · "))
 }
@@ -3103,10 +3410,12 @@ func driftColor(d float64) string {
 	}
 }
 
-// footerLine: queue preview on the left, the live sync gauge on the right.
+// footerLine: queue preview on the left, the live sync/health gauge on the right.
 func (m Model) footerLine(cw int) string {
 	right := ""
-	if m.master {
+	if hText, hStyle := m.syncHealthText(); hText != "" {
+		right = hStyle.Render(hText)
+	} else if m.master {
 		right = dim.Render(fmt.Sprintf("%d listening", len(m.peers)))
 	} else if m.st != nil && m.st.Pos != nil && m.st.Room {
 		right = lipgloss.NewStyle().Foreground(lipgloss.Color(driftColor(m.st.Drift))).
@@ -3117,6 +3426,14 @@ func (m Model) footerLine(cw int) string {
 	preview := m.queuePreview()
 	if m.queueOff { // /panel queue hides the preview half; the gauge stays
 		preview = ""
+	}
+	if right != "" && preview != "" {
+		avail := cw - lipgloss.Width(right) - 1
+		if avail < 6 {
+			preview = ""
+		} else if lipgloss.Width(preview) > avail {
+			preview = dim.Render(fitWidth(ansiSeq.ReplaceAllString(preview, ""), avail))
+		}
 	}
 	return joinLR(preview, right, cw)
 }

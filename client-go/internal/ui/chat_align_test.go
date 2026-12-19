@@ -175,9 +175,9 @@ func TestChatWordThatFitsIsWhole(t *testing.T) {
 	if lines := m.renderChatLinesAt(2 + 34); len(lines) != 2 || text(lines[1]) != word {
 		t.Fatalf("a word that fits the pane (rail + gap + word) was wrapped or cut: %q", lines)
 	}
-	lines := m.renderChatLinesAt(2 + 34 - 1) // one column short: cut with an ellipsis, never past the pane
-	if len(lines) != 2 || !strings.HasSuffix(text(lines[1]), "…") || lipgloss.Width(lines[1]) > 35 {
-		t.Fatalf("an over-wide word must be cut inside the pane: %q", lines)
+	lines := m.renderChatLinesAt(2 + 34 - 1) // one column short: lossless soft-wrap across rails, never dropped or past the pane
+	if len(lines) != 3 || text(lines[1])+text(lines[2]) != word || lipgloss.Width(lines[1]) > 35 || lipgloss.Width(lines[2]) > 35 {
+		t.Fatalf("an over-wide word must soft-wrap losslessly inside the pane: %q", lines)
 	}
 }
 

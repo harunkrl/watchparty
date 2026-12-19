@@ -81,8 +81,12 @@ func TestSlashCommands(t *testing.T) {
 	m.input.SetValue("/play a.mkv")
 	mm, c := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = mm.(Model)
-	if c == nil || !contains(logTexts(m.log), "> playing a.mkv") {
+	if c == nil || !contains(logTexts(m.log), "> opening a.mkv…") {
 		t.Fatalf("/play dispatch wrong: c=%v log=%v", c, logTexts(m.log))
+	}
+	m = upd(t, m, loadedMsg{name: "a.mkv"})
+	if !contains(logTexts(m.log), "> playing a.mkv") {
+		t.Fatalf("/play completion wrong: log=%v", logTexts(m.log))
 	}
 	m.input.SetValue("/skip")
 	m = upd(t, m, room.Event{Type: "queue", Queue: []string{"b.mkv"}}) // something to skip to
@@ -405,6 +409,10 @@ func TestPickerQEnqueues(t *testing.T) {
 	if m.mode != modeInput {
 		t.Fatal("q did not leave pick mode")
 	}
+	if !strings.Contains(m.View(), "queuing b.mkv…") {
+		t.Fatalf("no queuing log:\n%s", m.View())
+	}
+	m = upd(t, m, enqueuedMsg{name: "b.mkv"})
 	if !strings.Contains(m.View(), "queued b.mkv") {
 		t.Fatalf("no queued log:\n%s", m.View())
 	}
@@ -528,11 +536,15 @@ func TestPickerFlow(t *testing.T) {
 	if esc.mode != modeInput {
 		t.Fatal("esc did not leave picker")
 	}
-	// enter selects: back to input mode + local "> playing" log; the
-	// returned playFile cmd is deliberately not executed (nil player).
+	// enter selects: back to input mode + local "> opening" log; loadedMsg
+	// logs "> playing" once playFile completes.
 	ent := upd(t, m, tea.KeyMsg{Type: tea.KeyEnter})
-	if ent.mode != modeInput || !contains(logTexts(ent.log), "> playing a.mkv") {
+	if ent.mode != modeInput || !contains(logTexts(ent.log), "> opening a.mkv…") {
 		t.Fatalf("picker enter wrong: mode=%v log=%v", ent.mode, logTexts(ent.log))
+	}
+	ent = upd(t, ent, loadedMsg{name: "a.mkv"})
+	if !contains(logTexts(ent.log), "> playing a.mkv") {
+		t.Fatalf("picker loadedMsg wrong: log=%v", logTexts(ent.log))
 	}
 }
 
