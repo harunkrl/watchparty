@@ -35,6 +35,9 @@ const VIDEO_RE = /\.(mkv|mp4|webm|avi|mov|m4v|ts|flv|wmv|mpg|mpeg)$/i;
 
 fs.mkdirSync(VIDEOS, { recursive: true });
 
+const MAX_QUEUE = parseIntEnv('MAX_QUEUE', 500, { min: 1 });
+const MAX_LISTENERS = parseIntEnv('MAX_LISTENERS', 64, { min: 1 });
+
 const listeners = new Map(); // sse response -> client id
 const nickById = new Map(); // client id -> nick (notices name people, not ids)
 // pos/paused/posAt: last master heartbeat, so late joiners can seek
@@ -91,8 +94,15 @@ const listSubs = () => {
 // (bridges are rarely the address a friend can reach) — it is only picked
 // when no other private address exists. Loopback only as the last resort.
 // gap#5: the interfaces parameter makes the ranking unit-testable; production
-// code always calls it without arguments.
-function inviteHosts(interfaces = os.networkInterfaces()) {
+// code always calls it without arguments. INVITE_HOST (when set and valid
+// as a host/IP) overrides the auto-detected address.
+function inviteHosts(interfaces = os.networkInterfaces(), overrideHost = process.env.INVITE_HOST) {
+  const rawOverride = String(overrideHost ?? '').trim();
+  if (rawOverride && !/[\s/@?#\\]/.test(rawOverride)) {
+    const isBareV6 = (rawOverride.match(/:/g) || []).length >= 2 && !rawOverride.startsWith('[');
+    const host = isBareV6 ? `[${rawOverride}]` : rawOverride;
+    return [host, undefined];
+  }
   const oct = (a) => a.split('.').map(Number);
   const isCgnat = ([o1, o2]) => o1 === 100 && o2 >= 64 && o2 <= 127;
   const isDocker = ([o1, o2]) => o1 === 172 && o2 >= 16 && o2 <= 31;
@@ -289,7 +299,7 @@ const persistAndExit = () => {
   // always rejected so a corrupted snapshot cannot poison hello.
   const files = list();
   const onDisk = (n) => typeof n === 'string' && n.length > 0 && (!files || files.includes(n));
-  state.queue = Array.isArray(saved.queue) ? saved.queue.filter(onDisk) : [];
+  state.queue = Array.isArray(saved.queue) ? [...new Set(saved.queue.filter(onDisk))].slice(0, MAX_QUEUE) : [];
   if (onDisk(saved.now)) {
     state.now = saved.now;
     // F10 S3 (B1-1 + M2-02): the paused flag restores INDEPENDENTLY of
@@ -421,6 +431,7 @@ let lastQueueNotice = -Infinity;
 let lastMovedOnNotice = -Infinity;
 // F-S2: rate limit for the file-less position log line (operator visibility)
 let lastFilelessLog = -Infinity;
+let lastRosterCapLog = -Infinity;
 // F-S2 (cross-review R2, decided): a position without `file` cannot be
 // film-checked (wrongFile's blind spot). Every client since v1.5.1 (#49a)
 // sends it, so the stale-master case is covered; the file-less path stays
@@ -734,10 +745,10 @@ function handleCmd(cmd) {
     }
     case 'position':
       if (typeof cmd.t !== 'number' || !Number.isFinite(cmd.t) || cmd.t < 0) break; // same trust boundary as seek
-      // F-S2 (cross-review R2, decided): see logFilelessPosition — the
-      // file-less path stays relayed, logged for operator visibility
-      logFilelessPosition(cmd);
       if (!isClockOwner(cmd.from)) break;
+      // F-S2 (cross-review R2, decided): see logFilelessPosition — only log
+      // after ownership succeeds so dropped non-owner posts do not claim a relay.
+      logFilelessPosition(cmd);
       state.pos = cmd.t;
       state.paused = !!cmd.p;
       state.posAt = mono();
@@ -762,6 +773,13 @@ function handleCmd(cmd) {
       break;
     case 'enqueue':
       if ((list() || []).includes(cmd.name) && !state.queue.includes(cmd.name) && cmd.name !== state.now) {
+        if (state.queue.length >= MAX_QUEUE) {
+          if (mono() - lastQueueNotice > 2000) {
+            lastQueueNotice = mono();
+            broadcast({ type: 'notice', from: null, text: `queue is full (max ${MAX_QUEUE})` });
+          }
+          break;
+        }
         state.queue.push(cmd.name);
         const ev = { type: 'queue', queue: state.queue };
         const enqNick = nickById.get(cmd.from);
@@ -943,6 +961,14 @@ const server = http.createServer((req, res) => {
     const id = u.searchParams.get('id') || '';
     if (id.length > 128) {
       res.writeHead(400);
+      return res.end();
+    }
+    if (listeners.size >= MAX_LISTENERS) {
+      if (mono() - lastRosterCapLog > 10000) {
+        lastRosterCapLog = mono();
+        console.error(`watchparty: listener cap reached (${listeners.size}/${MAX_LISTENERS}); rejecting connection`);
+      }
+      res.writeHead(503);
       return res.end();
     }
     res.writeHead(200, {

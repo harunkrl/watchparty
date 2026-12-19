@@ -486,6 +486,69 @@ await scenario('[P1-10] 70 forged impostor ids relay one room-wide notice; a con
   }
 });
 
+// 11. INVITE_HOST overrides hello.invite (and suppresses inviteAlt)
+await scenario('[P1-11] INVITE_HOST overrides advertised hello invite address', async () => {
+  const s = await startServer(['a.mkv'], { env: { INVITE_HOST: 'watch.custom.ts.net' } });
+  try {
+    const h = await firstHello(s.base, 'inv1');
+    assert.equal(h.invite, `http://watch.custom.ts.net:${s.port}`, `hello.invite = ${h.invite}`);
+    assert.equal(h.inviteAlt, undefined, `hello.inviteAlt = ${h.inviteAlt}`);
+  } finally {
+    await s.stop();
+  }
+});
+
+// 12. Server-side queue and listener/roster caps (MAX_QUEUE, MAX_LISTENERS)
+await scenario('[P1-12] MAX_QUEUE caps enqueue and restore; MAX_LISTENERS caps SSE connections at 503', async () => {
+  let s = await startServer(['a.mkv', 'b.mkv', 'c.mkv', 'd.mkv'], {
+    env: { MAX_QUEUE: '2', MAX_LISTENERS: '2' },
+    rawState: JSON.stringify({ now: null, queue: ['a.mkv', 'b.mkv', 'c.mkv', 'a.mkv'], paused: false }),
+  });
+  try {
+    const h0 = await (await fetch(`${s.base}/health`)).json();
+    assert.equal(h0.queueLen, 2, `restored queue exceeded MAX_QUEUE: ${h0.queueLen}`);
+
+    const c1 = rawSse(s.base, 'c1', 'One');
+    const c2 = rawSse(s.base, 'c2', 'Two');
+    await waitUntil(() => c1.events.some((e) => e.type === 'hello') && c2.events.some((e) => e.type === 'hello'), 3000, 'two listeners connected');
+
+    // 3rd SSE connection rejected with 503
+    const r503 = await fetch(`${s.base}/events?id=c3&nick=Three`);
+    assert.equal(r503.status, 503, `expected 503 at MAX_LISTENERS=2, got ${r503.status}`);
+
+    // Enqueue beyond MAX_QUEUE=2 is ignored and emits notice
+    assert.equal((await post(s.base, { type: 'enqueue', from: 'c1', name: 'c.mkv' })).status, 204);
+    await waitUntil(() => c1.events.some((e) => e.type === 'notice' && /queue is full/.test(e.text)), 3000, 'queue full notice');
+    assert.equal((await (await fetch(`${s.base}/health`)).json()).queueLen, 2, 'queue grew past MAX_QUEUE');
+
+    // Closing one listener frees the slot for c3
+    c2.close();
+    await waitUntil(async () => (await (await fetch(`${s.base}/health`)).json()).listeners === 1, 3000, 'c2 disconnected');
+    const h3 = await firstHello(s.base, 'c3');
+    assert.equal(h3.type, 'hello');
+    c1.close();
+  } finally {
+    await s.stop();
+  }
+});
+
+// 13. Non-owner file-less position is dropped and NOT logged as relayed
+await scenario('[P1-13] non-owner file-less position does not emit relayed log', async () => {
+  const s = await startServer(['a.mkv', 'b.mkv'], { env: { CLAIM_FRESH_MS: '60000' } });
+  try {
+    const obs = rawSse(s.base, 'obs', 'Obs');
+    await waitUntil(() => obs.events.some((e) => e.type === 'hello'), 3000, 'hello');
+    assert.equal((await post(s.base, { type: 'load', from: 'm1', name: 'a.mkv' })).status, 204);
+    assert.equal((await post(s.base, { type: 'position', from: 'm1', t: 10, p: false, file: 'a.mkv' })).status, 204);
+    assert.equal((await post(s.base, { type: 'position', from: 'impostor', t: 99, p: false })).status, 204);
+    await sleep(200);
+    assert.ok(!/file-less position from "impostor" relayed/.test(s.out()), `dropped non-owner position logged as relayed:\n${s.out()}`);
+    obs.close();
+  } finally {
+    await s.stop();
+  }
+});
+
 const failed = results.filter(([r]) => r === 'FAIL');
 if (failed.length) {
   console.error(`\n${failed.length}/${results.length} P1 server test(s) failed:`);
